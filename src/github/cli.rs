@@ -48,11 +48,38 @@ pub struct Details {
     pub author: Option<Author>,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    pub updated_at: Option<String>,
+    pub review_decision: Option<String>,
     pub additions: u64,
     pub deletions: u64,
     pub changed_files: usize,
     #[serde(default)]
     pub files: Vec<ChangedFile>,
+}
+
+impl Details {
+    pub fn state_label(&self) -> &str {
+        match (self.state.as_str(), self.is_draft) {
+            ("OPEN", true) => "Draft",
+            ("OPEN", false) => "Open",
+            ("CLOSED", _) => "Closed",
+            ("MERGED", _) => "Merged",
+            (other, _) => other,
+        }
+    }
+
+    pub fn review_label(&self) -> Option<&'static str> {
+        match self.review_decision.as_deref() {
+            Some("APPROVED") => Some("Approved"),
+            Some("CHANGES_REQUESTED") => Some("Changes requested"),
+            Some("REVIEW_REQUIRED") => Some("Review required"),
+            _ => None,
+        }
+    }
+
+    pub fn updated_date(&self) -> Option<&str> {
+        self.updated_at.as_deref()?.split('T').next()
+    }
 }
 
 #[derive(Deserialize)]
@@ -72,7 +99,7 @@ pub fn details(pr: &PullRequest) -> Result<Details, String> {
             "view",
             &pr.url(),
             "--json",
-            "title,body,state,isDraft,author,baseRefName,headRefName,additions,deletions,changedFiles,files",
+            "title,body,state,isDraft,author,baseRefName,headRefName,updatedAt,reviewDecision,additions,deletions,changedFiles,files",
         ],
         None,
     )

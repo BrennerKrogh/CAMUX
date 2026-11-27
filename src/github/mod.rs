@@ -14,6 +14,8 @@ use crate::workspace::{GitHubSession, SessionKey, Workspace, process_directory};
 pub use cli::gh_executable;
 pub use pull_request::PullRequest;
 
+const MAX_DETAIL_REQUESTS: usize = 3;
+
 #[derive(Default)]
 pub struct GitHub {
     session: Option<SessionKey>,
@@ -57,6 +59,22 @@ impl GitHub {
                     }
                 }
             }
+        }
+        for (pr, state) in &mut self.details {
+            let DetailLoad::Loading(recv) = state else {
+                continue;
+            };
+            *state = match recv.try_recv() {
+                Ok(Ok(details)) => {
+                    self.titles.insert(pr.clone(), details.title.clone());
+                    DetailLoad::Loaded(details)
+                }
+                Ok(Err(error)) => DetailLoad::Failed(error),
+                Err(TryRecvError::Disconnected) => {
+                    DetailLoad::Failed("The GitHub lookup stopped unexpectedly.".to_owned())
+                }
+                Err(TryRecvError::Empty) => continue,
+            };
         }
     }
 
@@ -111,6 +129,13 @@ impl GitHub {
         });
     }
 
+    fn pending_details(&self) -> usize {
+        self.details
+            .values()
+            .filter(|state| matches!(state, DetailLoad::Loading(_)))
+            .count()
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, workspace: &Workspace) {
         let palette = Palette::for_ui(ui);
         let sessions = workspace.github_sessions();
@@ -127,9 +152,8 @@ impl GitHub {
                     .clicked()
                 {
                     self.refresh();
-                    if let Some(pr) = self.selected.clone() {
-                        self.load_details(ui.ctx(), &pr);
-                    }
+                    self.details
+                        .retain(|_, state| matches!(state, DetailLoad::Loading(_)));
                     ui.ctx().request_repaint();
                 }
                 if self.scan.is_some() {
@@ -141,6 +165,7 @@ impl GitHub {
         if sessions.is_empty() {
             self.session = None;
             self.selected = None;
+            ui.label(RichText::new("Linked pull requests (0)").strong());
             ui.label(RichText::new("Open a terminal session to see its pull requests.").weak());
             return;
         }
@@ -186,7 +211,7 @@ impl GitHub {
             self.selected = None;
         }
 
-        ui.label(RichText::new("Pull requests").strong());
+        ui.label(RichText::new(format!("Linked pull requests ({})", pull_requests.len())).strong());
         if pull_requests.is_empty() {
             let text = if self.scan.is_some() {
                 "Looking for pull requests on session branches…"
@@ -197,6 +222,7 @@ impl GitHub {
             return;
         }
 
+        let mut visible = Vec::new();
         let list_height = (ui.available_height() * 0.35).clamp(52.0, 200.0);
         ScrollArea::vertical()
             .id_salt("pull-requests")
@@ -209,17 +235,28 @@ impl GitHub {
                         .get(pr)
                         .map_or_else(|| id.clone(), |title| format!("{id}  {title}"));
                     let selected = self.selected.as_ref() == Some(pr);
-                    if ui
-                        .add(Button::selectable(selected, &label).wrap())
-                        .clicked()
-                    {
+                    let row = ui.add(Button::selectable(selected, &label).wrap());
+                    if row.clicked() {
                         self.selected = Some(pr.clone());
-                        if !self.details.contains_key(pr) {
-                            self.load_details(ui.ctx(), pr);
-                        }
+                    }
+                    if let Some(DetailLoad::Loaded(details)) = self.details.get(pr) {
+                        ui.label(RichText::new(list_metadata(details)).small().weak());
+                    } else if ui.is_rect_visible(row.rect) && !self.details.contains_key(pr) {
+                        visible.push(pr.clone());
                     }
                 }
             });
+        // Prefer the selected PR, then fetch rows the user can currently see.
+        let mut available = MAX_DETAIL_REQUESTS.saturating_sub(self.pending_details());
+        for pr in self.selected.clone().into_iter().chain(visible) {
+            if available == 0 {
+                break;
+            }
+            if !self.details.contains_key(&pr) {
+                self.load_details(ui.ctx(), &pr);
+                available -= 1;
+            }
+        }
         ui.separator();
 
         if let Some(pr) = self.selected.clone() {
@@ -230,24 +267,6 @@ impl GitHub {
     }
 
     fn show_details(&mut self, ui: &mut Ui, pr: &PullRequest) {
-        if let Some(DetailLoad::Loading(recv)) = self.details.get(pr) {
-            let loaded = match recv.try_recv() {
-                Ok(Ok(details)) => {
-                    self.titles.insert(pr.clone(), details.title.clone());
-                    Some(DetailLoad::Loaded(details))
-                }
-                Ok(Err(error)) => Some(DetailLoad::Failed(error)),
-                Err(TryRecvError::Disconnected) => Some(DetailLoad::Failed(
-                    "The GitHub lookup stopped unexpectedly.".to_owned(),
-                )),
-                Err(TryRecvError::Empty) => None,
-            };
-            if let Some(loaded) = loaded {
-                self.details.insert(pr.clone(), loaded);
-                ui.ctx().request_repaint();
-            }
-        }
-
         ui.hyperlink_to("Open on GitHub ↗", pr.url());
         ScrollArea::vertical()
             .id_salt(("pull-request-detail", pr))
@@ -255,7 +274,13 @@ impl GitHub {
                 Some(DetailLoad::Loaded(details)) => show_loaded_details(ui, details),
                 Some(DetailLoad::Failed(error)) => {
                     ui.label(RichText::new(error).color(Palette::for_ui(ui).critical));
-                    if ui.button("Retry").clicked() {
+                    if ui
+                        .add_enabled(
+                            self.pending_details() < MAX_DETAIL_REQUESTS,
+                            Button::new("Retry"),
+                        )
+                        .clicked()
+                    {
                         self.load_details(ui.ctx(), pr);
                     }
                 }
@@ -278,17 +303,30 @@ impl GitHub {
     }
 }
 
+fn list_metadata(details: &cli::Details) -> String {
+    let mut fields = vec![details.state_label().to_owned()];
+    if let Some(author) = &details.author {
+        fields.push(format!("@{}", author.login));
+    }
+    if let Some(review) = details.review_label() {
+        fields.push(review.to_owned());
+    }
+    let noun = if details.changed_files == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    fields.push(format!("{} {noun}", details.changed_files));
+    if let Some(date) = details.updated_date() {
+        fields.push(format!("Updated {date}"));
+    }
+    fields.join(" · ")
+}
+
 fn show_loaded_details(ui: &mut Ui, details: &cli::Details) {
     ui.heading(&details.title);
-    let state = match (details.state.as_str(), details.is_draft) {
-        ("OPEN", true) => "Draft",
-        ("OPEN", false) => "Open",
-        ("CLOSED", _) => "Closed",
-        ("MERGED", _) => "Merged",
-        (other, _) => other,
-    };
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(state).strong());
+        ui.label(RichText::new(details.state_label()).strong());
         if let Some(author) = &details.author {
             ui.label(RichText::new(&author.login).weak());
         }
@@ -299,6 +337,12 @@ fn show_loaded_details(ui: &mut Ui, details: &cli::Details) {
             ))
             .monospace(),
         );
+        if let Some(review) = details.review_label() {
+            ui.label(review);
+        }
+        if let Some(date) = details.updated_date() {
+            ui.label(RichText::new(format!("Updated {date}")).weak());
+        }
     });
     if !details.body.trim().is_empty() {
         ui.add_space(6.0);
