@@ -1079,14 +1079,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
+        // Branch lookups can keep repainting after a click has been handled.
         harness.get_by_label_contains("Session 1 ·").click();
-        harness.run();
+        harness.step();
         harness.get_by_label("acme/widgets #12");
         harness.get_by_label("acme/widgets #18");
         assert!(harness.query_by_label("acme/widgets #37").is_none());
 
         harness.get_by_label_contains("Session 2 ·").click();
-        harness.run();
+        harness.step();
         harness.get_by_label("acme/widgets #37");
         assert!(harness.query_by_label("acme/widgets #12").is_none());
 
@@ -1107,22 +1108,22 @@ mod tests {
             }),
         );
         harness.get_by_label("acme/widgets #37").click();
-        harness.run();
+        harness.step();
         harness.get_by_label("Improve session restore");
         harness.get_by_label("src/workspace/state.rs");
         harness.get_by_label("Open on GitHub ↗");
 
         harness.get_by_label("All sessions").click();
-        harness.run();
+        harness.step();
         harness.get_by_label("acme/widgets #12");
         harness.get_by_label_contains("acme/widgets #37");
 
         harness.state().workspace.save_now();
         drop(harness);
         let mut restored = workspace(Some(Menu::GitHub));
-        restored.run();
+        restored.step();
         restored.get_by_label_contains("Session 2 ·").click();
-        restored.run();
+        restored.step();
         restored.get_by_label("acme/widgets #37");
         assert!(restored.query_by_label("acme/widgets #12").is_none());
         drop(restored);
