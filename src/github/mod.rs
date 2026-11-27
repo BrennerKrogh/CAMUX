@@ -5,14 +5,19 @@ mod pull_request;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use eframe::egui::{self, Align, Button, Layout, RichText, ScrollArea, Ui};
 
 use crate::theme::Palette;
+use crate::tracker::clock;
 use crate::workspace::{GitHubSession, SessionKey, Workspace, process_directory};
 
 pub use cli::gh_executable;
 pub use pull_request::PullRequest;
+
+const MAX_DETAIL_REQUESTS: usize = 3;
+const MAX_UNREAD_REQUESTS: usize = 3;
 
 #[derive(Default)]
 pub struct GitHub {
@@ -20,6 +25,7 @@ pub struct GitHub {
     selected: Option<PullRequest>,
     titles: HashMap<PullRequest, String>,
     details: HashMap<PullRequest, DetailLoad>,
+    unread: HashMap<String, UnreadLoad>,
     scanned: Vec<SessionKey>,
     scan: Option<Receiver<BranchMatch>>,
     refresh: bool,
@@ -35,6 +41,11 @@ enum DetailLoad {
     Loading(Receiver<Result<cli::Details, String>>),
     Loaded(cli::Details),
     Failed(String),
+}
+
+enum UnreadLoad {
+    Loading(Receiver<HashSet<u64>>),
+    Ready(HashSet<u64>),
 }
 
 impl GitHub {
@@ -57,6 +68,32 @@ impl GitHub {
                     }
                 }
             }
+        }
+        for (pr, state) in &mut self.details {
+            let DetailLoad::Loading(recv) = state else {
+                continue;
+            };
+            *state = match recv.try_recv() {
+                Ok(Ok(details)) => {
+                    self.titles.insert(pr.clone(), details.title.clone());
+                    DetailLoad::Loaded(details)
+                }
+                Ok(Err(error)) => DetailLoad::Failed(error),
+                Err(TryRecvError::Disconnected) => {
+                    DetailLoad::Failed("The GitHub lookup stopped unexpectedly.".to_owned())
+                }
+                Err(TryRecvError::Empty) => continue,
+            };
+        }
+        for state in self.unread.values_mut() {
+            let UnreadLoad::Loading(recv) = state else {
+                continue;
+            };
+            *state = match recv.try_recv() {
+                Ok(unread) => UnreadLoad::Ready(unread),
+                Err(TryRecvError::Disconnected) => UnreadLoad::Ready(HashSet::new()),
+                Err(TryRecvError::Empty) => continue,
+            };
         }
     }
 
@@ -111,6 +148,41 @@ impl GitHub {
         });
     }
 
+    fn pending_details(&self) -> usize {
+        self.details
+            .values()
+            .filter(|state| matches!(state, DetailLoad::Loading(_)))
+            .count()
+    }
+
+    fn load_unread(&mut self, ctx: &egui::Context, repositories: Vec<String>) {
+        let pending = self
+            .unread
+            .values()
+            .filter(|state| matches!(state, UnreadLoad::Loading(_)))
+            .count();
+        let mut available = MAX_UNREAD_REQUESTS.saturating_sub(pending);
+        for repo in repositories {
+            if available == 0 {
+                break;
+            }
+            if self.unread.contains_key(&repo) {
+                continue;
+            }
+            let (send, recv) = mpsc::channel();
+            self.unread.insert(repo.clone(), UnreadLoad::Loading(recv));
+            available -= 1;
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                if let Ok(unread) = cli::unread_pull_requests(&repo) {
+                    let _ = send.send(unread);
+                }
+                drop(send);
+                ctx.request_repaint();
+            });
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, workspace: &Workspace) {
         let palette = Palette::for_ui(ui);
         let sessions = workspace.github_sessions();
@@ -127,9 +199,10 @@ impl GitHub {
                     .clicked()
                 {
                     self.refresh();
-                    if let Some(pr) = self.selected.clone() {
-                        self.load_details(ui.ctx(), &pr);
-                    }
+                    self.details
+                        .retain(|_, state| matches!(state, DetailLoad::Loading(_)));
+                    self.unread
+                        .retain(|_, state| matches!(state, UnreadLoad::Loading(_)));
                     ui.ctx().request_repaint();
                 }
                 if self.scan.is_some() {
@@ -141,6 +214,7 @@ impl GitHub {
         if sessions.is_empty() {
             self.session = None;
             self.selected = None;
+            ui.label(RichText::new("Linked pull requests (0)").strong());
             ui.label(RichText::new("Open a terminal session to see its pull requests.").weak());
             return;
         }
@@ -186,7 +260,7 @@ impl GitHub {
             self.selected = None;
         }
 
-        ui.label(RichText::new("Pull requests").strong());
+        ui.label(RichText::new(format!("Linked pull requests ({})", pull_requests.len())).strong());
         if pull_requests.is_empty() {
             let text = if self.scan.is_some() {
                 "Looking for pull requests on session branches…"
@@ -197,29 +271,51 @@ impl GitHub {
             return;
         }
 
+        let mut visible = Vec::new();
+        let mut unread_repositories = Vec::new();
+        let now = clock::now();
+        ui.ctx().request_repaint_after(Duration::from_secs(30));
         let list_height = (ui.available_height() * 0.35).clamp(52.0, 200.0);
         ScrollArea::vertical()
             .id_salt("pull-requests")
             .max_height(list_height)
             .show(ui, |ui| {
                 for pr in pull_requests {
-                    let id = format!("{} #{}", pr.repository(), pr.number);
-                    let label = self
-                        .titles
-                        .get(pr)
-                        .map_or_else(|| id.clone(), |title| format!("{id}  {title}"));
+                    let repo = pr.repository();
+                    let unread = matches!(self.unread.get(&repo), Some(UnreadLoad::Ready(numbers)) if numbers.contains(&pr.number));
+                    let details = match self.details.get(pr) {
+                        Some(DetailLoad::Loaded(details)) => Some(details),
+                        _ => None,
+                    };
+                    let title = self.titles.get(pr).map(String::as_str);
+                    let label = pull_request_label(ui, pr, &repo, title, details, unread, now);
                     let selected = self.selected.as_ref() == Some(pr);
-                    if ui
-                        .add(Button::selectable(selected, &label).wrap())
-                        .clicked()
-                    {
+                    let row = ui.add(Button::selectable(selected, label).wrap());
+                    if row.clicked() {
                         self.selected = Some(pr.clone());
+                    }
+                    if ui.is_rect_visible(row.rect) {
                         if !self.details.contains_key(pr) {
-                            self.load_details(ui.ctx(), pr);
+                            visible.push(pr.clone());
+                        }
+                        if !self.unread.contains_key(&repo) {
+                            unread_repositories.push(repo);
                         }
                     }
                 }
             });
+        self.load_unread(ui.ctx(), unread_repositories);
+        // Prefer the selected PR, then fetch rows the user can currently see.
+        let mut available = MAX_DETAIL_REQUESTS.saturating_sub(self.pending_details());
+        for pr in self.selected.clone().into_iter().chain(visible) {
+            if available == 0 {
+                break;
+            }
+            if !self.details.contains_key(&pr) {
+                self.load_details(ui.ctx(), &pr);
+                available -= 1;
+            }
+        }
         ui.separator();
 
         if let Some(pr) = self.selected.clone() {
@@ -230,24 +326,6 @@ impl GitHub {
     }
 
     fn show_details(&mut self, ui: &mut Ui, pr: &PullRequest) {
-        if let Some(DetailLoad::Loading(recv)) = self.details.get(pr) {
-            let loaded = match recv.try_recv() {
-                Ok(Ok(details)) => {
-                    self.titles.insert(pr.clone(), details.title.clone());
-                    Some(DetailLoad::Loaded(details))
-                }
-                Ok(Err(error)) => Some(DetailLoad::Failed(error)),
-                Err(TryRecvError::Disconnected) => Some(DetailLoad::Failed(
-                    "The GitHub lookup stopped unexpectedly.".to_owned(),
-                )),
-                Err(TryRecvError::Empty) => None,
-            };
-            if let Some(loaded) = loaded {
-                self.details.insert(pr.clone(), loaded);
-                ui.ctx().request_repaint();
-            }
-        }
-
         ui.hyperlink_to("Open on GitHub ↗", pr.url());
         ScrollArea::vertical()
             .id_salt(("pull-request-detail", pr))
@@ -255,7 +333,13 @@ impl GitHub {
                 Some(DetailLoad::Loaded(details)) => show_loaded_details(ui, details),
                 Some(DetailLoad::Failed(error)) => {
                     ui.label(RichText::new(error).color(Palette::for_ui(ui).critical));
-                    if ui.button("Retry").clicked() {
+                    if ui
+                        .add_enabled(
+                            self.pending_details() < MAX_DETAIL_REQUESTS,
+                            Button::new("Retry"),
+                        )
+                        .clicked()
+                    {
                         self.load_details(ui.ctx(), pr);
                     }
                 }
@@ -276,19 +360,128 @@ impl GitHub {
             .unwrap();
         self.details.insert(pr, DetailLoad::Loading(recv));
     }
+
+    #[cfg(test)]
+    pub fn preview_unread(&mut self, repo: &str, numbers: &[u64]) {
+        self.unread.insert(
+            repo.to_owned(),
+            UnreadLoad::Ready(numbers.iter().copied().collect()),
+        );
+    }
+}
+
+fn pull_request_label(
+    ui: &Ui,
+    pr: &PullRequest,
+    repo: &str,
+    title: Option<&str>,
+    details: Option<&cli::Details>,
+    unread: bool,
+    now: i64,
+) -> egui::text::LayoutJob {
+    let palette = Palette::for_ui(ui);
+    let mut label = egui::text::LayoutJob::default();
+    let mut metadata = vec![format!("#{}", pr.number), repo.to_owned()];
+    if let Some(details) = details {
+        append_metadata(&mut metadata, details, now);
+    }
+    if unread {
+        metadata.push("Unread".to_owned());
+    }
+    label.append(
+        &metadata.join(" · "),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::TextStyle::Small.resolve(ui.style()),
+            color: palette.text_secondary,
+            ..Default::default()
+        },
+    );
+    if let Some(title) = title {
+        label.append(
+            &format!("\n{title}"),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::TextStyle::Body.resolve(ui.style()),
+                color: palette.text,
+                ..Default::default()
+            },
+        );
+    }
+    label
+}
+
+fn append_metadata(fields: &mut Vec<String>, details: &cli::Details, now: i64) {
+    let opened = details.created_at.as_deref().and_then(|at| age(at, now));
+    match (&details.author, opened) {
+        (Some(author), Some(age)) => fields.push(format!("{} opened {age}", author.login)),
+        (Some(author), None) => fields.push(author.login.clone()),
+        (None, Some(age)) => fields.push(format!("Opened {age}")),
+        (None, None) => {}
+    }
+    fields.push(details.state_label().to_owned());
+    if let Some(review) = details.review_label() {
+        fields.push(review.to_owned());
+    }
+    if let Some(count) = details.total_comments_count.filter(|&count| count > 0) {
+        let noun = if count == 1 { "comment" } else { "comments" };
+        fields.push(format!("{count} {noun}"));
+    }
+    if let Some(checks) = details.checks.as_ref().and_then(cli::Checks::label) {
+        fields.push(checks);
+    }
+    if let Some(stack) = &details.stack {
+        fields.push(format!("Stack {} of {}", stack.position, stack.size));
+    }
+    if !details.assignees.is_empty() {
+        fields.push(format!("Assigned to {}", details.assignees.join(", ")));
+    }
+    if !details.labels.is_empty() {
+        fields.push(details.labels.join(", "));
+    }
+    let noun = if details.changed_files == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    fields.push(format!("{} {noun}", details.changed_files));
+    if let Some(date) = details.updated_date() {
+        fields.push(format!("Updated {date}"));
+    }
+}
+
+fn age(at: &str, now: i64) -> Option<String> {
+    let seconds = now.saturating_sub(clock::parse_iso(at)?).max(0);
+    let (count, unit) = match seconds {
+        0..60 => return Some("just now".to_owned()),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86400 => (seconds / 3600, "hour"),
+        _ => (seconds / clock::DAY, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    Some(format!("{count} {unit}{plural} ago"))
+}
+
+#[cfg(test)]
+#[test]
+fn opening_age_uses_elapsed_minutes_hours_and_days() {
+    let opened = "2026-11-26T19:00:00Z";
+    let at = clock::parse_iso(opened).unwrap();
+    for (seconds, expected) in [
+        (3, "just now"),
+        (60, "1 minute ago"),
+        (180, "3 minutes ago"),
+        (3 * 3600, "3 hours ago"),
+        (clock::DAY, "1 day ago"),
+    ] {
+        assert_eq!(age(opened, at + seconds).as_deref(), Some(expected));
+    }
 }
 
 fn show_loaded_details(ui: &mut Ui, details: &cli::Details) {
     ui.heading(&details.title);
-    let state = match (details.state.as_str(), details.is_draft) {
-        ("OPEN", true) => "Draft",
-        ("OPEN", false) => "Open",
-        ("CLOSED", _) => "Closed",
-        ("MERGED", _) => "Merged",
-        (other, _) => other,
-    };
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(state).strong());
+        ui.label(RichText::new(details.state_label()).strong());
         if let Some(author) = &details.author {
             ui.label(RichText::new(&author.login).weak());
         }
@@ -299,6 +492,12 @@ fn show_loaded_details(ui: &mut Ui, details: &cli::Details) {
             ))
             .monospace(),
         );
+        if let Some(review) = details.review_label() {
+            ui.label(review);
+        }
+        if let Some(date) = details.updated_date() {
+            ui.label(RichText::new(format!("Updated {date}")).weak());
+        }
     });
     if !details.body.trim().is_empty() {
         ui.add_space(6.0);

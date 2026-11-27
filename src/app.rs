@@ -1036,6 +1036,29 @@ mod tests {
     #[test]
     fn github_tab_opens_session_pull_requests_and_restores_links() {
         let directory = scratch("github-tab");
+        let details = |title: &str| {
+            serde_json::json!({
+                "title": title,
+                "body": "Keep pull request links when reopening a workspace.",
+                "state": "OPEN",
+                "isDraft": false,
+                "author": { "login": "octocat" },
+                "baseRefName": "main",
+                "headRefName": "session-restore",
+                "reviewDecision": "REVIEW_REQUIRED",
+                "createdAt": "2026-11-26T19:00:00Z",
+                "updatedAt": "2026-11-26T20:00:00Z",
+                "totalCommentsCount": 1,
+                "checks": { "state": "SUCCESS", "count": 2 },
+                "stack": { "position": 2, "size": 3 },
+                "assignees": ["renan"],
+                "labels": ["ui"],
+                "additions": 13,
+                "deletions": 2,
+                "changedFiles": 1,
+                "files": [{ "path": "src/workspace/state.rs" }]
+            })
+        };
         let workspace = |menu| {
             let state = directory.join("state.json");
             let mut launch = Launch::command("/bin/cat", &[]);
@@ -1044,7 +1067,17 @@ mod tests {
                 Harness::builder()
                     .with_size(vec2(900.0, 500.0))
                     .build_eframe(move |cc| {
-                        CamuxApp::new(cc, options(menu, Some(launch), Some(state)))
+                        let mut app = CamuxApp::new(cc, options(menu, Some(launch), Some(state)));
+                        app.github.preview_unread("acme/widgets", &[37]);
+                        for (number, title) in [
+                            (12, "Normalize pull request links"),
+                            (18, "Filter pull requests by session"),
+                            (37, "Improve session restore"),
+                        ] {
+                            let url = format!("https://github.com/acme/widgets/pull/{number}");
+                            app.github.preview_details(&url, details(title));
+                        }
+                        app
                     }),
             )
         };
@@ -1067,14 +1100,12 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             harness.step();
-            if harness.query_by_label("acme/widgets #12").is_some()
-                && harness.query_by_label("acme/widgets #37").is_some()
-            {
+            if harness.query_by_label("Linked pull requests (3)").is_some() {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "both PRs should be listed"
+                "all three linked PRs should be counted"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1082,32 +1113,21 @@ mod tests {
         // Branch lookups can keep repainting after a click has been handled.
         harness.get_by_label_contains("Session 1 ·").click();
         harness.step();
-        harness.get_by_label("acme/widgets #12");
-        harness.get_by_label("acme/widgets #18");
-        assert!(harness.query_by_label("acme/widgets #37").is_none());
+        harness.get_by_label("Linked pull requests (2)");
+        harness.get_by_label_contains("#12 · acme/widgets");
+        harness.get_by_label_contains("#18 · acme/widgets");
+        assert!(harness.query_by_label_contains("#37 · acme/widgets").is_none());
 
         harness.get_by_label_contains("Session 2 ·").click();
         harness.step();
-        harness.get_by_label("acme/widgets #37");
-        assert!(harness.query_by_label("acme/widgets #12").is_none());
+        harness.get_by_label("Linked pull requests (1)");
+        harness.get_by_label_contains("#37 · acme/widgets · octocat opened");
+        harness.get_by_label_contains("Review required · 1 comment · Checks passed (2)");
+        harness.get_by_label_contains("Stack 2 of 3");
+        harness.get_by_label_contains("Assigned to renan · ui · 1 file · Updated 2026-11-26 · Unread");
+        assert!(harness.query_by_label_contains("#12 · acme/widgets").is_none());
 
-        harness.state_mut().github.preview_details(
-            "https://github.com/acme/widgets/pull/37",
-            serde_json::json!({
-                "title": "Improve session restore",
-                "body": "Keep pull request links when reopening a workspace.",
-                "state": "OPEN",
-                "isDraft": false,
-                "author": { "login": "octocat" },
-                "baseRefName": "main",
-                "headRefName": "session-restore",
-                "additions": 13,
-                "deletions": 2,
-                "changedFiles": 1,
-                "files": [{ "path": "src/workspace/state.rs" }]
-            }),
-        );
-        harness.get_by_label("acme/widgets #37").click();
+        harness.get_by_label_contains("#37 · acme/widgets").click();
         harness.step();
         harness.get_by_label("Improve session restore");
         harness.get_by_label("src/workspace/state.rs");
@@ -1115,8 +1135,9 @@ mod tests {
 
         harness.get_by_label("All sessions").click();
         harness.step();
-        harness.get_by_label("acme/widgets #12");
-        harness.get_by_label_contains("acme/widgets #37");
+        harness.get_by_label("Linked pull requests (3)");
+        harness.get_by_label_contains("#12 · acme/widgets");
+        harness.get_by_label_contains("#37 · acme/widgets");
 
         harness.state().workspace.save_now();
         drop(harness);
@@ -1124,8 +1145,9 @@ mod tests {
         restored.step();
         restored.get_by_label_contains("Session 2 ·").click();
         restored.step();
-        restored.get_by_label("acme/widgets #37");
-        assert!(restored.query_by_label("acme/widgets #12").is_none());
+        restored.get_by_label("Linked pull requests (1)");
+        restored.get_by_label_contains("#37 · acme/widgets");
+        assert!(restored.query_by_label_contains("#12 · acme/widgets").is_none());
         drop(restored);
         std::fs::remove_dir_all(directory).unwrap();
     }
