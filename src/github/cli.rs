@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -48,8 +49,16 @@ pub struct Details {
     pub author: Option<Author>,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    pub created_at: Option<String>,
     pub updated_at: Option<String>,
     pub review_decision: Option<String>,
+    pub total_comments_count: Option<u64>,
+    pub checks: Option<Checks>,
+    pub stack: Option<Stack>,
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
     pub additions: u64,
     pub deletions: u64,
     pub changed_files: usize,
@@ -92,17 +101,120 @@ pub struct ChangedFile {
     pub path: String,
 }
 
+#[derive(Deserialize)]
+pub struct Checks {
+    pub state: String,
+    pub count: u64,
+}
+
+#[derive(Deserialize)]
+pub struct Stack {
+    pub position: u64,
+    pub size: u64,
+}
+
+impl Checks {
+    pub fn label(&self) -> Option<String> {
+        let state = match self.state.as_str() {
+            "SUCCESS" => "Checks passed",
+            "FAILURE" | "ERROR" => "Checks failed",
+            "EXPECTED" | "PENDING" => "Checks pending",
+            _ => return None,
+        };
+        (self.count > 0).then(|| format!("{state} ({})", self.count))
+    }
+}
+
 pub fn details(pr: &PullRequest) -> Result<Details, String> {
+    const QUERY: &str = r#"
+        query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              title body state isDraft author { login }
+              baseRefName headRefName createdAt updatedAt reviewDecision totalCommentsCount
+              additions deletions changedFiles files(first: 100) { nodes { path } }
+              assignees(first: 100) { nodes { login } }
+              labels(first: 100) { nodes { name } }
+              stack { size }
+              stackEntry { position }
+              commits(last: 1) {
+                nodes { commit { statusCheckRollup { state contexts(first: 1) { totalCount } } } }
+              }
+            }
+          }
+        }
+    "#;
+    const SELECT: &str = r#"
+        .data.repository.pullRequest
+        | .files = [.files.nodes[]? | select(. != null)]
+        | .assignees = [.assignees.nodes[]? | .login // empty]
+        | .labels = [.labels.nodes[]? | .name // empty]
+        | .checks = (.commits.nodes[0].commit.statusCheckRollup
+            | if . == null then null else {state, count: .contexts.totalCount} end)
+        | .stack = (if .stackEntry == null or .stack == null then null
+            else {position: .stackEntry.position, size: .stack.size} end)
+    "#;
+    let repo = pr.repository();
+    let (owner, name) = repo
+        .split_once('/')
+        .expect("owner and repository are separated by a slash");
     run_gh(
         &[
-            "pr",
-            "view",
-            &pr.url(),
-            "--json",
-            "title,body,state,isDraft,author,baseRefName,headRefName,updatedAt,reviewDecision,additions,deletions,changedFiles,files",
+            "api",
+            "graphql",
+            "--hostname",
+            "github.com",
+            "-f",
+            &format!("query={QUERY}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+            "-F",
+            &format!("number={}", pr.number),
+            "--jq",
+            SELECT,
         ],
         None,
     )
+}
+
+#[derive(Deserialize)]
+struct Notification {
+    unread: bool,
+    subject: NotificationSubject,
+}
+
+#[derive(Deserialize)]
+struct NotificationSubject {
+    #[serde(rename = "type")]
+    kind: String,
+    url: Option<String>,
+}
+
+pub fn unread_pull_requests(repo: &str) -> Result<HashSet<u64>, String> {
+    let endpoint = format!("repos/{repo}/notifications?all=false&per_page=50");
+    let pages: Vec<Vec<Notification>> = run_gh(
+        &[
+            "api",
+            &endpoint,
+            "--hostname",
+            "github.com",
+            "--paginate",
+            "--slurp",
+        ],
+        None,
+    )?;
+    let prefix = format!("https://api.github.com/repos/{repo}/pulls/");
+    Ok(pages
+        .into_iter()
+        .flatten()
+        .filter(|notification| notification.unread && notification.subject.kind == "PullRequest")
+        .filter_map(|notification| {
+            let url = notification.subject.url?.to_ascii_lowercase();
+            url.strip_prefix(&prefix)?.parse().ok()
+        })
+        .collect())
 }
 
 fn run_gh<T: DeserializeOwned>(args: &[&str], directory: Option<&Path>) -> Result<T, String> {

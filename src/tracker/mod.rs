@@ -12,7 +12,7 @@
 //! requests ("check the review on PR #n") can later be matched to the events
 //! that prompt them and answered automatically.
 
-mod clock;
+pub(crate) mod clock;
 pub mod panel;
 mod sources;
 mod store;

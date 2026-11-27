@@ -1045,8 +1045,14 @@ mod tests {
                 "author": { "login": "octocat" },
                 "baseRefName": "main",
                 "headRefName": "session-restore",
-                "reviewDecision": "APPROVED",
+                "reviewDecision": "REVIEW_REQUIRED",
+                "createdAt": "2026-11-26T19:00:00Z",
                 "updatedAt": "2026-11-26T20:00:00Z",
+                "totalCommentsCount": 1,
+                "checks": { "state": "SUCCESS", "count": 2 },
+                "stack": { "position": 2, "size": 3 },
+                "assignees": ["renan"],
+                "labels": ["ui"],
                 "additions": 13,
                 "deletions": 2,
                 "changedFiles": 1,
@@ -1062,6 +1068,7 @@ mod tests {
                     .with_size(vec2(900.0, 500.0))
                     .build_eframe(move |cc| {
                         let mut app = CamuxApp::new(cc, options(menu, Some(launch), Some(state)));
+                        app.github.preview_unread("acme/widgets", &[37]);
                         for (number, title) in [
                             (12, "Normalize pull request links"),
                             (18, "Filter pull requests by session"),
@@ -1107,17 +1114,20 @@ mod tests {
         harness.get_by_label_contains("Session 1 ·").click();
         harness.step();
         harness.get_by_label("Linked pull requests (2)");
-        harness.get_by_label_contains("acme/widgets #12");
-        harness.get_by_label_contains("acme/widgets #18");
-        assert!(harness.query_by_label_contains("acme/widgets #37").is_none());
+        harness.get_by_label_contains("#12 · acme/widgets");
+        harness.get_by_label_contains("#18 · acme/widgets");
+        assert!(harness.query_by_label_contains("#37 · acme/widgets").is_none());
 
         harness.get_by_label_contains("Session 2 ·").click();
         harness.step();
         harness.get_by_label("Linked pull requests (1)");
-        harness.get_by_label("Open · @octocat · Approved · 1 file · Updated 2026-11-26");
-        assert!(harness.query_by_label_contains("acme/widgets #12").is_none());
+        harness.get_by_label_contains("#37 · acme/widgets · octocat opened");
+        harness.get_by_label_contains("Review required · 1 comment · Checks passed (2)");
+        harness.get_by_label_contains("Stack 2 of 3");
+        harness.get_by_label_contains("Assigned to renan · ui · 1 file · Updated 2026-11-26 · Unread");
+        assert!(harness.query_by_label_contains("#12 · acme/widgets").is_none());
 
-        harness.get_by_label_contains("acme/widgets #37").click();
+        harness.get_by_label_contains("#37 · acme/widgets").click();
         harness.step();
         harness.get_by_label("Improve session restore");
         harness.get_by_label("src/workspace/state.rs");
@@ -1126,8 +1136,8 @@ mod tests {
         harness.get_by_label("All sessions").click();
         harness.step();
         harness.get_by_label("Linked pull requests (3)");
-        harness.get_by_label_contains("acme/widgets #12");
-        harness.get_by_label_contains("acme/widgets #37");
+        harness.get_by_label_contains("#12 · acme/widgets");
+        harness.get_by_label_contains("#37 · acme/widgets");
 
         harness.state().workspace.save_now();
         drop(harness);
@@ -1136,8 +1146,8 @@ mod tests {
         restored.get_by_label_contains("Session 2 ·").click();
         restored.step();
         restored.get_by_label("Linked pull requests (1)");
-        restored.get_by_label_contains("acme/widgets #37");
-        assert!(restored.query_by_label_contains("acme/widgets #12").is_none());
+        restored.get_by_label_contains("#37 · acme/widgets");
+        assert!(restored.query_by_label_contains("#12 · acme/widgets").is_none());
         drop(restored);
         std::fs::remove_dir_all(directory).unwrap();
     }
