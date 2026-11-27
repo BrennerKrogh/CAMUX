@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,8 +11,8 @@ use super::imports::{self, Dependency};
 
 const MAX_FILES: usize = 24_000;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
-const MAX_BOXES: usize = 6;
-const MAX_CHILDREN: usize = 4;
+const PAGE_SIZE: usize = 16;
+const PREVIEW_BUDGET: usize = 64;
 
 pub(super) struct Project {
     pub root: PathBuf,
@@ -37,6 +38,7 @@ pub(super) struct Node {
     pub scope: Scope,
     pub kind: Kind,
     pub parent: Option<usize>,
+    pub children: Range<usize>,
     pub summary: String,
     pub fallback: String,
     pub file: Option<FileCard>,
@@ -54,14 +56,14 @@ pub(super) struct FileCard {
 pub(super) enum Kind {
     File(usize),
     Folder,
-    Group,
 }
 
 pub(super) struct View {
     pub scope: Scope,
     pub nodes: Vec<Node>,
     pub group_count: usize,
-    pub group_edges: Vec<Edge>,
+    pub page: usize,
+    pub pages: usize,
     pub edges: Vec<Edge>,
 }
 
@@ -220,48 +222,54 @@ impl Project {
     }
 
     pub fn view(&self, scope: Scope) -> View {
-        let mut nodes = self.children(&scope, None, MAX_BOXES, &HashMap::new());
+        self.view_page(scope, 0)
+    }
+
+    pub fn view_page(&self, scope: Scope, page: usize) -> View {
+        let groups = self.directory_entries(&scope);
+        let pages = groups.len().div_ceil(PAGE_SIZE).max(1);
+        let page = page.min(pages - 1);
+        let mut nodes: Vec<_> = groups
+            .into_iter()
+            .skip(page * PAGE_SIZE)
+            .take(PAGE_SIZE)
+            .map(|(path, members)| self.entry_node(path, members, None))
+            .collect();
         let group_count = nodes.len();
-        let group_owners = owners(&nodes);
-        let group_edges = self.connections(&group_owners);
-        let mut importance = HashMap::new();
-        for edge in &group_edges {
-            for link in &edge.imports {
-                *importance.entry(link.source).or_default() += 1;
-                *importance.entry(link.target).or_default() += 1;
-            }
-        }
+        let folders = nodes
+            .iter()
+            .filter(|node| node.kind == Kind::Folder)
+            .count();
+        let preview = (PREVIEW_BUDGET / folders.max(1)).min(PAGE_SIZE);
+
         for parent in 0..group_count {
             if nodes[parent].kind == Kind::Folder {
-                let children = self.children(
-                    &nodes[parent].scope,
-                    Some(parent),
-                    MAX_CHILDREN,
-                    &importance,
+                let entries = self.directory_entries(&nodes[parent].scope);
+                let start = nodes.len();
+                nodes.extend(
+                    entries
+                        .into_iter()
+                        .take(preview)
+                        .map(|(path, members)| self.entry_node(path, members, Some(parent))),
                 );
-                nodes.extend(children);
+                nodes[parent].children = start..nodes.len();
             }
         }
 
-        // The deepest visible node owns each file, so arrows run between the
-        // actual file boxes whenever both endpoints appear in the graph.
+        // Enclosures are only visual context. Edges connect visible entries,
+        // while a larger folder can be opened to see the rest of its entries.
         let edges = self.connections(&owners(&nodes));
         View {
             scope,
             nodes,
             group_count,
-            group_edges,
+            page,
+            pages,
             edges,
         }
     }
 
-    fn children(
-        &self,
-        scope: &Scope,
-        parent: Option<usize>,
-        limit: usize,
-        importance: &HashMap<usize, usize>,
-    ) -> Vec<Node> {
+    fn directory_entries(&self, scope: &Scope) -> Vec<(PathBuf, Vec<usize>)> {
         let mut groups: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
         for &file in &scope.members {
             let path = &self.files[file].path;
@@ -274,60 +282,32 @@ impl Project {
                     .push(file);
             }
         }
-        let mut groups: Vec<_> = groups
-            .into_iter()
-            .map(|(path, members)| {
-                let weight: usize = members.iter().filter_map(|file| importance.get(file)).sum();
-                (path, members, weight)
-            })
-            .collect();
-        groups.sort_by(|(a, a_files, a_weight), (b, b_files, b_weight)| {
-            b_weight
-                .cmp(a_weight)
-                .then(b_files.len().cmp(&a_files.len()))
-                .then(a.cmp(b))
-        });
-        let remaining = (groups.len() > limit).then(|| groups.split_off(limit - 1));
-        let mut nodes: Vec<_> = groups
-            .into_iter()
-            .map(|(path, members, _)| {
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let kind = if self.files[members[0]].path == path {
-                    Kind::File(members[0])
-                } else {
-                    Kind::Folder
-                };
-                self.node(
-                    Scope {
-                        name,
-                        directory: path,
-                        members,
-                    },
-                    kind,
-                    parent,
-                )
-            })
-            .collect();
-        if let Some(remaining) = remaining {
-            let members = remaining
-                .into_iter()
-                .flat_map(|(_, members, _)| members)
-                .collect();
-            nodes.push(self.node(
-                Scope {
-                    name: "Other modules".into(),
-                    directory: scope.directory.clone(),
-                    members,
-                },
-                Kind::Group,
-                parent,
-            ));
-        }
-        nodes
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups
+            .sort_by(|(a, a_files), (b, b_files)| b_files.len().cmp(&a_files.len()).then(a.cmp(b)));
+        groups
+    }
+
+    fn entry_node(&self, path: PathBuf, members: Vec<usize>, parent: Option<usize>) -> Node {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let kind = if self.files[members[0]].path == path {
+            Kind::File(members[0])
+        } else {
+            Kind::Folder
+        };
+        self.node(
+            Scope {
+                name,
+                directory: path,
+                members,
+            },
+            kind,
+            parent,
+        )
     }
 
     fn connections(&self, owners: &HashMap<usize, usize>) -> Vec<Edge> {
@@ -368,23 +348,17 @@ impl Project {
                 );
                 (file.summary.clone(), fallback, Some(file.card.clone()))
             }
-            Kind::Folder | Kind::Group => {
-                let summary = if kind == Kind::Folder {
-                    self.folder_summary(&scope.directory)
-                } else {
-                    String::new()
-                };
-                (
-                    summary,
-                    quantity(scope.members.len(), "source file", "source files"),
-                    None,
-                )
-            }
+            Kind::Folder => (
+                self.folder_summary(&scope.directory),
+                quantity(scope.members.len(), "source file", "source files"),
+                None,
+            ),
         };
         Node {
             scope,
             kind,
             parent,
+            children: 0..0,
             summary,
             fallback,
             file,
@@ -458,6 +432,7 @@ fn owners(nodes: &[Node]) -> HashMap<usize, usize> {
     nodes
         .iter()
         .enumerate()
+        .filter(|(_, node)| node.children.is_empty())
         .flat_map(|(id, node)| node.scope.members.iter().map(move |&file| (file, id)))
         .collect()
 }
@@ -647,6 +622,15 @@ mod tests {
             .find(|node| node.scope.name == "src")
             .unwrap();
         let view = project.view(src.scope.clone());
+        let overview_entries: Vec<_> = overview.nodes[src.children.clone()]
+            .iter()
+            .map(|node| &node.scope.directory)
+            .collect();
+        let entered_entries: Vec<_> = view.nodes[..view.group_count]
+            .iter()
+            .map(|node| &node.scope.directory)
+            .collect();
+        assert_eq!(overview_entries, entered_entries);
         let node = |path| {
             view.nodes
                 .iter()
@@ -678,72 +662,52 @@ mod tests {
     }
 
     #[test]
-    fn overview_aggregates_cross_module_edges_and_keeps_every_file_reachable() {
-        let mut files: Vec<_> = (0..10)
+    fn browsing_large_folders_keeps_all_real_entries_reachable() {
+        let count = PAGE_SIZE + 5;
+        let files: Vec<_> = (0..count)
             .map(|id| SourceFile {
-                path: PathBuf::from(format!("src/module{id}/index.ts")),
+                path: PathBuf::from(format!("src/module{id:02}/index.ts")),
                 summary: String::new(),
-                card: FileCard {
-                    lines: Some(1),
-                    ..Default::default()
-                },
-                imports: Vec::new(),
+                card: FileCard::default(),
+                imports: (id == 0)
+                    .then_some(Dependency { target: 1, line: 2 })
+                    .into_iter()
+                    .collect(),
             })
             .collect();
-        files[0].imports = [1, 8, 9]
-            .map(|target| Dependency {
-                target,
-                line: target + 1,
-            })
-            .to_vec();
         let project = Project {
             root: "/test/project".into(),
             files,
             limited: false,
         };
-        let root = project.overview();
-        let overview = project.view(root.nodes[0].scope.clone());
-        assert_eq!(overview.group_count, MAX_BOXES);
+        let overview = project.overview();
+        let src = &overview.nodes[0];
+        let first = project.view(src.scope.clone());
+        let second = project.view_page(src.scope.clone(), 1);
+        let names = |view: &View, ids: Range<usize>| {
+            ids.map(|id| view.nodes[id].scope.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(first.pages, 2);
         assert_eq!(
-            overview.group_edges,
-            [
-                Edge {
-                    from: 0,
-                    to: 1,
-                    imports: vec![FileImport {
-                        source: 0,
-                        target: 1,
-                        line: 2
-                    }]
-                },
-                Edge {
-                    from: 0,
-                    to: 5,
-                    imports: vec![
-                        FileImport {
-                            source: 0,
-                            target: 8,
-                            line: 9
-                        },
-                        FileImport {
-                            source: 0,
-                            target: 9,
-                            line: 10
-                        }
-                    ]
-                }
-            ]
+            names(&overview, src.children.clone()),
+            names(&first, 0..first.group_count)
         );
-        let others = &overview.nodes[overview.group_count - 1];
-        assert!(others.kind == Kind::Group);
-        let expanded = project.view(others.scope.clone());
-        let members: BTreeSet<_> = expanded
-            .nodes
-            .iter()
-            .take(expanded.group_count)
-            .flat_map(|node| &node.scope.members)
-            .copied()
-            .collect();
-        assert_eq!(members, (5..10).collect());
+        let visible = [
+            names(&first, 0..first.group_count),
+            names(&second, 0..second.group_count),
+        ]
+        .concat();
+        assert_eq!(
+            visible,
+            (0..count)
+                .map(|id| format!("module{id:02}"))
+                .collect::<Vec<_>>()
+        );
+
+        let link = &first.edges[0];
+        assert_eq!(first.node_label(link.from), "module00/index.ts");
+        assert_eq!(first.node_label(link.to), "module01/index.ts");
     }
 }

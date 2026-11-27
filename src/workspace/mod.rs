@@ -185,6 +185,8 @@ pub struct WorkArea {
     /// What the session is doing, as the model last titled it. Filled in
     /// by [`Workspace::work_areas`].
     pub topic: Option<String>,
+    /// Files the agent has changed, most recent first.
+    pub files: Vec<PathBuf>,
 }
 
 impl WorkArea {
@@ -239,21 +241,35 @@ impl Capture {
                         .unwrap_or_default();
                     let area = foreground.label().zip(foreground.directory.clone()).map(
                         |(label, root)| {
-                            let session = match &foreground.resume {
-                                Some(Resume::Claude { session }) => Some(session.as_str()),
-                                _ => None,
+                            let agent = match &foreground.resume {
+                                Some(Resume::Claude { session }) => {
+                                    Some(work::Agent::Claude { session })
+                                }
+                                Some(Resume::Codex { session }) => Some(work::Agent::Codex {
+                                    session: session.as_deref(),
+                                }),
+                                None => None,
                             };
                             // Claude Code keeps transcripts beside its session records.
                             let projects = claude_sessions.with_file_name("projects");
-                            let folder =
-                                work::latest_folder(&root, session, &projects, &pane.screen)
-                                    .unwrap_or_else(|| root.clone());
-                            (label, root, folder)
+                            let codex = std::env::home_dir()
+                                .unwrap_or_default()
+                                .join(".codex/sessions");
+                            let logs = work::Logs {
+                                claude_projects: &projects,
+                                codex_sessions: &codex,
+                            };
+                            let files = agent
+                                .map(|agent| work::edited_files(&agent, &root, &logs))
+                                .unwrap_or_default();
+                            let folder = work::latest_folder(&root, &files, &pane.screen)
+                                .unwrap_or_else(|| root.clone());
+                            (label, root, folder, files)
                         },
                     );
                     let mut areas = areas.lock().unwrap();
                     match area {
-                        Some((label, root, folder)) => {
+                        Some((label, root, folder, files)) => {
                             // Keep the time of the last real move.
                             let since = areas
                                 .get(&pane.id)
@@ -268,6 +284,7 @@ impl Capture {
                                     folder,
                                     since,
                                     topic: None,
+                                    files,
                                 },
                             );
                         }

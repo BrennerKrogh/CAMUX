@@ -144,6 +144,7 @@ impl Projection {
 const NODE_TITLE_SIZE: f32 = 12.0;
 const NODE_DETAIL_SIZE: f32 = 10.0;
 const BOX_HALF: Point = Point::new(1.52, 1.10, 1.04);
+const FILE_CARD_SCALE: f32 = 0.78;
 const MAX_THICKNESS_LINES: usize = 1_000;
 
 fn file_half_depth(lines: usize) -> f32 {
@@ -172,7 +173,8 @@ impl Body {
         let Some(file) = &node.file else {
             return Self::solid(front, size);
         };
-        let half = Point::new(1.86, 2.16, file_half_depth(file.lines.unwrap_or(0))) * size;
+        let half = Point::new(1.86, 2.16, file_half_depth(file.lines.unwrap_or(0)))
+            * (size * FILE_CARD_SCALE);
         // Extrude back from the same front plane, regardless of line count.
         let center = front - Point::new(0.0, 0.0, half.z);
         Self {
@@ -255,6 +257,9 @@ const BOX_EDGES: [(usize, usize); 12] = [
     (2, 6),
     (3, 7),
 ];
+
+const FILE_FRONT: [usize; 4] = [6, 7, 3, 2];
+const FACE_PADDING: Vec2 = vec2(6.0, 4.0);
 
 const SIDES: [([usize; 4], f32); 6] = [
     ([0, 1, 2, 3], 0.23),
@@ -357,14 +362,13 @@ fn cross(a: Vec2, b: Vec2) -> f32 {
 
 impl Scene {
     pub fn new(view: &View) -> Self {
-        let bodies = grouped_bodies(view);
-        let radius = bodies
-            .iter()
+        let bodies = layout_bodies(view);
+        let solids = || bodies.iter().filter(|body| !body.enclosure);
+        let radius = solids()
             .map(|body| body.center.length() + body.half.length())
             .fold(0.0, f32::max);
         let distance = 22.0 + radius * 3.0;
-        let floor = bodies
-            .iter()
+        let floor = solids()
             .map(|body| body.center.y - body.half.y)
             .fold(0.0, f32::min)
             - 0.8;
@@ -386,13 +390,17 @@ impl Scene {
     }
 
     fn projection(&self, rect: Rect) -> Projection {
-        let scale = ((rect.width() - 32.0) / self.fit.width())
-            .min((rect.height() - 82.0) / self.fit.height())
+        self.projection_for(rect, self.camera)
+    }
+
+    fn projection_for(&self, rect: Rect, camera: Camera) -> Projection {
+        let scale = ((rect.width() - 24.0) / self.fit.width())
+            .min((rect.height() - 68.0) / self.fit.height())
             .clamp(5.0, 94.0)
-            * self.camera.zoom;
+            * camera.zoom;
         Projection::new(
-            self.camera,
-            rect.center() + self.camera.offset - scale * self.fit.center().to_vec2(),
+            camera,
+            rect.center() + camera.offset - scale * self.fit.center().to_vec2(),
             scale,
             self.distance,
         )
@@ -445,6 +453,7 @@ impl Scene {
         let painter = ui.painter_at(rect);
         let palette = Palette::for_ui(ui);
         let projection = self.projection(rect);
+        let home_projection = self.projection_for(rect, self.home);
         draw_floor(&painter, &projection, palette, self.floor, &self.bodies);
 
         let mut boxes: Vec<_> = self
@@ -522,9 +531,6 @@ impl Scene {
         });
         let node_active =
             |id| selected == Some(Selection::Node(id)) || hovered == Some(Selection::Node(id));
-        for shape in boxes.iter().filter(|shape| shape.enclosure) {
-            draw_enclosure(&painter, shape, palette, node_active(shape.id));
-        }
         for connection in &connections {
             let active = selected == Some(Selection::Edge(connection.id))
                 || hovered == Some(Selection::Edge(connection.id));
@@ -549,7 +555,27 @@ impl Scene {
         for shape in boxes.iter().filter(|shape| !shape.enclosure) {
             let active = node_active(shape.id)
                 || active_edge.is_some_and(|edge| edge.from == shape.id || edge.to == shape.id);
-            draw_box(&painter, shape, &view.nodes[shape.id], palette, active);
+            let node = &view.nodes[shape.id];
+            draw_box(&painter, shape, node, palette, active);
+            if let Some(file) = &node.file
+                && shape.faces[3].visible()
+                && let Some(front) = LabelPlane::new(FILE_FRONT.map(|i| shape.corners[i]))
+            {
+                let body = self.bodies[shape.id];
+                let corners = body.corners();
+                // The home camera sets text layout. Only the glyph transform
+                // uses the live camera, so orbiting never changes the rows.
+                if let Some(home) =
+                    LabelPlane::new(FILE_FRONT.map(|i| home_projection.project(corners[i]).0))
+                {
+                    let text = FilePageText::layout(&painter, node, file, palette, &home);
+                    text.draw(&painter, palette, &front, &home, self.camera.zoom);
+                }
+            }
+        }
+
+        for shape in boxes.iter().filter(|shape| shape.enclosure) {
+            draw_enclosure(&painter, shape, palette, node_active(shape.id));
         }
 
         for connection in connections {
@@ -602,48 +628,36 @@ pub(super) struct Interaction {
     pub pointer: Pos2,
 }
 
-fn grouped_bodies(view: &View) -> Vec<Body> {
-    let centers = layout::positions(view.group_count, &view.group_edges);
-    let spread = if view.nodes.len() > view.group_count {
-        1.30
-    } else {
-        1.0
-    };
-    let mut bodies: Vec<_> = centers
-        .into_iter()
-        .zip(&view.nodes)
-        .map(|(center, node)| Body::for_node(center * spread, 1.0, node))
-        .collect();
-    let mut members = vec![Vec::new(); view.group_count];
-    for node in &view.nodes[view.group_count..] {
-        let parent = node.parent.unwrap();
-        members[parent].push(bodies.len());
-        bodies.push(Body::for_node(bodies[parent].center, 0.82, node));
-    }
-    for (parent, children) in members
+fn layout_bodies(view: &View) -> Vec<Body> {
+    let mut bodies: Vec<_> = view
+        .nodes
         .iter()
-        .enumerate()
-        .filter(|(_, children)| !children.is_empty())
-    {
-        let count = children.len();
-        let mut group = Vec::with_capacity(count);
-        for (index, &child) in children.iter().enumerate() {
-            let x = match count {
-                1 => 0.0,
-                _ if index % 2 == 0 => -1.68,
-                _ => 1.68,
-            };
-            let z = if count < 3 {
-                0.0
-            } else if index < 2 {
-                -1.18
-            } else {
-                1.18
-            };
-            bodies[child].center = bodies[child].center + Point::new(x, 0.0, z);
-            group.push(bodies[child]);
+        .map(|node| Body::for_node(Point::default(), 1.0, node))
+        .collect();
+    let mut indices = vec![None; view.nodes.len()];
+    let mut primary = Vec::new();
+    for (id, node) in view.nodes.iter().enumerate() {
+        if node.children.is_empty() {
+            indices[id] = Some(primary.len());
+            primary.push(id);
         }
-        bodies[parent] = Body::enclosing(&group);
+    }
+
+    let radii: Vec<_> = primary.iter().map(|&id| bodies[id].half.length()).collect();
+    let edges = view
+        .edges
+        .iter()
+        .filter_map(|edge| Some((indices[edge.from]?, indices[edge.to]?, edge.count())));
+    for (id, center) in primary.into_iter().zip(layout::positions(&radii, edges)) {
+        bodies[id].center = bodies[id].center + center;
+    }
+
+    // Bounds follow the graph. They have no forces, mass or influence on the
+    // camera fit, even when imports pull members toward another directory.
+    for (id, node) in view.nodes.iter().enumerate() {
+        if !node.children.is_empty() {
+            bodies[id] = Body::enclosing(&bodies[node.children.clone()]);
+        }
     }
     bodies
 }
@@ -653,8 +667,9 @@ fn initial_view(bodies: &[Body], distance: f32) -> (Camera, Rect) {
     let mut best = (default, Rect::from_center_size(Pos2::ZERO, vec2(3.5, 2.5)));
     let mut best_score = f32::NEG_INFINITY;
 
-    // Choose an opening angle with clear projected gaps between the boxes.
-    for pitch in [default.pitch, 0.41, 0.74] {
+    // Score the fitted view in the same proportions as the opening sidebar.
+    const SIDEBAR_ASPECT: f32 = 0.9;
+    for pitch in [default.pitch, 0.41, 0.74, 0.90] {
         // Start on the side of the scene where the fixed file fronts are visible.
         for yaw in [default.yaw, -0.65, -0.12, 0.14, 0.40, 0.65] {
             let camera = Camera {
@@ -663,23 +678,15 @@ fn initial_view(bodies: &[Body], distance: f32) -> (Camera, Rect) {
                 ..default
             };
             let projection = Projection::new(camera, Pos2::ZERO, 1.0, distance);
-            let projected: Vec<_> = bodies
+            let bounds: Vec<_> = bodies
                 .iter()
                 .enumerate()
-                .map(|(id, &body)| BoxShape::new(id, body, &projection))
+                .filter(|(_, body)| !body.enclosure)
+                .map(|(id, &body)| BoxShape::new(id, body, &projection).bounds)
                 .collect();
-            let Some(total) = projected
-                .iter()
-                .map(|shape| shape.bounds)
-                .reduce(|a, b| a.union(b))
-            else {
+            let Some(total) = bounds.iter().copied().reduce(|a, b| a.union(b)) else {
                 continue;
             };
-            let bounds: Vec<_> = projected
-                .iter()
-                .filter(|shape| !shape.enclosure)
-                .map(|shape| shape.bounds)
-                .collect();
             let mut separation = 10.0_f32;
             for (index, a) in bounds.iter().enumerate() {
                 for b in &bounds[index + 1..] {
@@ -688,9 +695,13 @@ fn initial_view(bodies: &[Body], distance: f32) -> (Camera, Rect) {
                     separation = separation.min(gap.x.max(gap.y));
                 }
             }
-            let score = separation
-                - total.width().max(total.height() * 1.65) * 0.13
-                - (pitch - default.pitch).abs() * 0.75;
+            let width = total.width();
+            let height = total.height() * SIDEBAR_ASPECT;
+            let scale = width.max(height).recip();
+            let coverage = width.min(height) * scale;
+            let score = separation * scale + coverage * 0.30
+                - (pitch - default.pitch).abs() * 0.045
+                - yaw.abs() * 0.08;
             if score > best_score {
                 best_score = score;
                 best = (camera, total);
@@ -818,24 +829,20 @@ fn draw_enclosure(painter: &egui::Painter, shape: &BoxShape, palette: Palette, a
     let color = if active {
         palette.accent
     } else {
-        palette.text_secondary
+        palette.text_secondary.gamma_multiply(0.55)
     };
+    let radius = if active { 1.55 } else { 1.1 };
     for (a, b) in BOX_EDGES {
-        let front = SIDES.iter().zip(&shape.faces).any(|((corners, _), face)| {
+        if SIDES.iter().zip(&shape.faces).any(|((corners, _), face)| {
             corners.contains(&a) && corners.contains(&b) && face.visible()
-        });
-        let dots = if front {
-            color
-        } else {
-            color.gamma_multiply(0.45)
-        };
-        let radius = if active { 1.55 } else { 1.1 };
-        painter.extend(Shape::dotted_line(
-            &[shape.corners[a], shape.corners[b]],
-            dots,
-            5.5,
-            radius,
-        ));
+        }) {
+            painter.extend(Shape::dotted_line(
+                &[shape.corners[a], shape.corners[b]],
+                color,
+                5.5,
+                radius,
+            ));
+        }
     }
 }
 
@@ -925,7 +932,6 @@ fn draw_box(
     let tint = match node.kind {
         Kind::File(_) => palette.baseline,
         Kind::Folder => palette.accent,
-        Kind::Group => palette.text_secondary,
     };
     let outline = Stroke::new(
         if active { 1.7 } else { 1.0 },
@@ -953,11 +959,6 @@ fn draw_box(
         ));
     }
     if let Some(file) = &node.file {
-        if shape.faces[3].visible()
-            && let Some(front) = LabelPlane::new([6, 7, 3, 2].map(|i| shape.corners[i]))
-        {
-            front.draw_page(painter, node, file, palette);
-        }
         if file.lines.is_some_and(|lines| lines > MAX_THICKNESS_LINES) {
             for (face, corners) in [(2, [5, 6, 2, 1]), (4, [7, 4, 0, 3])] {
                 if shape.faces[face].visible()
@@ -1025,107 +1026,13 @@ impl LabelPlane {
             center,
             across,
             down,
-            width: half_width * 2.0 - 6.0,
-            height: half_height * 2.0 - 4.0,
+            width: half_width * 2.0 - FACE_PADDING.x,
+            height: half_height * 2.0 - FACE_PADDING.y,
         })
     }
 
     fn usable_area(&self) -> f32 {
         self.width.max(0.0) * self.height.max(0.0)
-    }
-
-    fn draw_page(&self, painter: &egui::Painter, node: &Node, file: &FileCard, palette: Palette) {
-        if self.width < NODE_TITLE_SIZE {
-            return;
-        }
-        let title = aligned_face_label(
-            painter,
-            &node.scope.name,
-            NODE_TITLE_SIZE,
-            palette.text,
-            self.width,
-            1,
-            egui::Align::Min,
-        );
-        if title.rect.height() > self.height {
-            return;
-        }
-
-        let gap = 2.0;
-        let indent = 6.0;
-        let top = -self.height * 0.5;
-        let right = self.width * 0.5;
-        let remaining = self.height - title.rect.height() - gap;
-        let text = if node.summary.is_empty() {
-            &file.preview
-        } else {
-            &node.summary
-        };
-        let body_rows =
-            painter.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(NODE_DETAIL_SIZE)));
-        let reserve = if text.is_empty() {
-            0.0
-        } else {
-            body_rows + gap
-        };
-        let footer = page_footer(
-            painter,
-            file,
-            palette.text_secondary,
-            self.width,
-            remaining - reserve,
-        )
-        .or_else(|| page_footer(painter, file, palette.text_secondary, self.width, remaining))
-        .or_else(|| {
-            let lines = line_count(file);
-            let galley = aligned_face_label(
-                painter,
-                &lines,
-                8.5,
-                palette.text_secondary,
-                self.width,
-                1,
-                egui::Align::Max,
-            );
-            (!galley.elided && galley.rect.height() <= remaining).then_some(galley)
-        });
-        let footer_height = footer
-            .as_ref()
-            .map_or(0.0, |galley| galley.rect.height() + gap);
-        let body_height = remaining - footer_height;
-        let title_height = title.rect.height();
-        let title_pos = vec2(-right + title.rect.width() * 0.5, top + title_height * 0.5);
-        paint_face_text(painter, title, palette.text, self, title_pos);
-
-        let max_rows = ((body_height / body_rows) as usize).min(4);
-        if let Some(body) = (1..=max_rows)
-            .rev()
-            .map(|lines| {
-                aligned_face_label(
-                    painter,
-                    text,
-                    NODE_DETAIL_SIZE,
-                    palette.text,
-                    (self.width - indent).max(0.0),
-                    lines,
-                    egui::Align::Min,
-                )
-            })
-            .find(|galley| galley.rect.height() <= body_height && !galley.is_empty())
-        {
-            let center = vec2(
-                -right + indent + body.rect.width() * 0.5,
-                top + title_height + gap + body.rect.height() * 0.5,
-            );
-            paint_face_text(painter, body, palette.text, self, center);
-        }
-        if let Some(footer) = footer {
-            let center = vec2(
-                right - footer.rect.width() * 0.5,
-                -top - footer.rect.height() * 0.5,
-            );
-            paint_face_text(painter, footer, palette.text_secondary, self, center);
-        }
     }
 
     fn draw_overflow(&self, painter: &egui::Painter, color: Color32) {
@@ -1180,6 +1087,144 @@ impl LabelPlane {
             paint_face_text(painter, detail, color, self, vec2(0.0, detail_position));
         } else {
             paint_face_text(painter, title, color, self, Vec2::ZERO);
+        }
+    }
+}
+
+struct FilePageText {
+    title: Arc<egui::Galley>,
+    body: Option<Arc<egui::Galley>>,
+    footer: Option<Arc<egui::Galley>>,
+}
+
+impl FilePageText {
+    const GAP: f32 = 2.0;
+    const INDENT: f32 = 6.0;
+
+    fn layout(
+        painter: &egui::Painter,
+        node: &Node,
+        file: &FileCard,
+        palette: Palette,
+        home: &LabelPlane,
+    ) -> Self {
+        // Prepare the same text even for small cards, so zooming in can
+        // reveal it without choosing a new paragraph or metadata format.
+        let width = home.width.max(52.0);
+        let height = home.height.max(57.0);
+        let title = aligned_face_label(
+            painter,
+            &node.scope.name,
+            NODE_TITLE_SIZE,
+            palette.text,
+            width,
+            1,
+            egui::Align::Min,
+        );
+        let remaining = height - title.rect.height() - Self::GAP;
+        let text = if node.summary.is_empty() {
+            &file.preview
+        } else {
+            &node.summary
+        };
+        let row_height =
+            painter.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(NODE_DETAIL_SIZE)));
+        let reserve = if text.is_empty() {
+            0.0
+        } else {
+            row_height + Self::GAP
+        };
+        let footer = page_footer(
+            painter,
+            file,
+            palette.text_secondary,
+            width,
+            remaining - reserve,
+        )
+        .or_else(|| page_footer(painter, file, palette.text_secondary, width, remaining));
+        let body_height = remaining
+            - footer
+                .as_ref()
+                .map_or(0.0, |galley| galley.rect.height() + Self::GAP);
+        let max_rows = ((body_height / row_height) as usize).min(4);
+        let body = (1..=max_rows)
+            .rev()
+            .map(|rows| {
+                aligned_face_label(
+                    painter,
+                    text,
+                    NODE_DETAIL_SIZE,
+                    palette.text,
+                    width - Self::INDENT,
+                    rows,
+                    egui::Align::Min,
+                )
+            })
+            .find(|galley| galley.rect.height() <= body_height && !galley.is_empty());
+        Self {
+            title,
+            body,
+            footer,
+        }
+    }
+
+    fn draw(
+        self,
+        painter: &egui::Painter,
+        palette: Palette,
+        face: &LabelPlane,
+        home: &LabelPlane,
+        zoom: f32,
+    ) {
+        let face_size = vec2(face.width, face.height) + FACE_PADDING;
+        // Keep perspective foreshortening, but take zoom out of the glyph scale.
+        let home_size = vec2(home.width, home.height) + FACE_PADDING;
+        let scale = face_size / home_size / zoom;
+        let extent = face_size - FACE_PADDING * scale;
+        let title_size = self.title.size() * scale;
+        if title_size.x > extent.x || title_size.y > extent.y {
+            return;
+        }
+
+        let top_left = -extent * 0.5;
+        let bottom_right = extent * 0.5;
+        let gap = Self::GAP * scale.y;
+        let indent = Self::INDENT * scale.x;
+        let remaining = extent.y - title_size.y - gap;
+        let footer = self.footer.filter(|galley| {
+            let size = galley.size() * scale;
+            size.x <= extent.x && size.y <= remaining
+        });
+        let body_height = remaining
+            - footer
+                .as_ref()
+                .map_or(0.0, |galley| galley.size().y * scale.y + gap);
+
+        paint_scaled_face_text(
+            painter,
+            self.title,
+            palette.text,
+            face,
+            top_left + title_size * 0.5,
+            scale,
+        );
+        if let Some(body) = self.body {
+            let size = body.size() * scale;
+            if size.x + indent <= extent.x && size.y <= body_height {
+                let position = top_left + vec2(indent, title_size.y + gap) + size * 0.5;
+                paint_scaled_face_text(painter, body, palette.text, face, position, scale);
+            }
+        }
+        if let Some(footer) = footer {
+            let position = bottom_right - footer.size() * scale * 0.5;
+            paint_scaled_face_text(
+                painter,
+                footer,
+                palette.text_secondary,
+                face,
+                position,
+                scale,
+            );
         }
     }
 }
@@ -1256,10 +1301,21 @@ fn aligned_face_label(
 
 fn paint_face_text(
     painter: &egui::Painter,
+    galley: Arc<egui::Galley>,
+    color: Color32,
+    face: &LabelPlane,
+    position: Vec2,
+) {
+    paint_scaled_face_text(painter, galley, color, face, position, Vec2::splat(1.0));
+}
+
+fn paint_scaled_face_text(
+    painter: &egui::Painter,
     mut galley: Arc<egui::Galley>,
     color: Color32,
     face: &LabelPlane,
     position: Vec2,
+    scale: Vec2,
 ) {
     // Preserve the texture atlas coordinates while laying the glyphs on the face.
     let shift = -galley.rect.center().to_vec2();
@@ -1271,7 +1327,7 @@ fn paint_face_text(
         let row = Arc::make_mut(&mut placed.row);
         row.visuals.mesh_bounds = Rect::NOTHING;
         for vertex in &mut row.visuals.mesh.vertices {
-            let local = vertex.pos.to_vec2() + offset;
+            let local = (vertex.pos.to_vec2() + offset) * scale;
             vertex.pos = (face.across * local.x + face.down * local.y).to_pos2();
             row.visuals.mesh_bounds.extend_with(vertex.pos);
         }
@@ -1288,6 +1344,39 @@ fn paint_face_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_enclosing_folder_leaves_its_children_in_the_same_3d_layout() {
+        use crate::code_map::project::Project;
+        let root = std::env::temp_dir().join(format!("camux-enclosure-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.ts"), "import './shared';").unwrap();
+        for file in ["shared.ts", "tool.ts", "config.ts", "data.ts"] {
+            std::fs::write(root.join("src").join(file), "export {};").unwrap();
+        }
+        let project = Project::scan(&root, false).unwrap();
+        let overview = project.overview();
+        let src = &overview.nodes[0];
+        let inside = project.view(src.scope.clone());
+        let nested = Scene::new(&overview);
+        let direct = Scene::new(&inside);
+        assert!(nested.bodies[0].enclosure);
+        assert_eq!(nested.distance, direct.distance);
+        assert_eq!(nested.fit, direct.fit);
+        for (a, b) in nested.bodies[src.children.clone()]
+            .iter()
+            .zip(&direct.bodies)
+        {
+            assert_eq!(a.center, b.center);
+        }
+        let y = direct.bodies[0].center.y;
+        assert!(
+            direct.bodies[1..]
+                .iter()
+                .any(|body| (body.center.y - y).abs() > 1.0)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn file_depth_increases_with_lines_and_stops_at_the_cap() {

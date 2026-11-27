@@ -90,8 +90,8 @@ impl LoadedMap {
         self.scene = Scene::new(self.views.last().unwrap());
     }
 
-    /// Enters a folder or group, or asks for a file to be opened in the
-    /// editor. Returns true if the view changed.
+    /// Enters a folder or asks for a file to be opened in the editor.
+    /// Returns true if the view changed.
     fn open_node(&mut self, id: usize) -> bool {
         let view = self.views.last().unwrap();
         let node = &view.nodes[id];
@@ -153,12 +153,29 @@ impl LoadedMap {
                 self.views.truncate(depth);
                 self.begin_view();
             }
+            let view = self.views.last().unwrap();
+            if view.pages > 1 {
+                let previous = ui
+                    .add_enabled(view.page > 0, egui::Button::new("Previous page"))
+                    .clicked();
+                ui.label(format!("{} / {}", view.page + 1, view.pages));
+                let next = ui
+                    .add_enabled(view.page + 1 < view.pages, egui::Button::new("Next page"))
+                    .clicked();
+                if previous || next {
+                    let page = if next { view.page + 1 } else { view.page - 1 };
+                    let current = self.project.view_page(view.scope.clone(), page);
+                    *self.views.last_mut().unwrap() = current;
+                    self.begin_view();
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("Reset view").clicked() {
                     self.scene.reset();
                 }
                 ui.label(
-                    RichText::new("Double-click a folder to enter it, a file to edit it").color(palette.text_secondary),
+                    RichText::new("Double-click a folder to enter it, a file to edit it")
+                        .color(palette.text_secondary),
                 );
             });
         });
@@ -274,7 +291,6 @@ impl LoadedMap {
                             Selection::Node(id) => match view.nodes[id].kind {
                                 Kind::File(_) => "Source file",
                                 Kind::Folder => "Folder",
-                                Kind::Group => "Grouped modules",
                             },
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -320,15 +336,13 @@ impl LoadedMap {
                 }
             }
         });
-        if node.kind != Kind::Group {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(node.scope.directory.display().to_string())
-                        .color(palette.text_secondary),
-                )
-                .truncate(),
-            );
-        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(node.scope.directory.display().to_string())
+                    .color(palette.text_secondary),
+            )
+            .truncate(),
+        );
         if !node.summary.is_empty() {
             ui.label(&node.summary);
         }

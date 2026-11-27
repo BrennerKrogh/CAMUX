@@ -336,8 +336,21 @@ pub fn show(ui: &mut Ui, tracker: Option<&Tracker>, state: &mut PanelState) {
 /// A row with a chevron that shows or hides `body`, closed at first. The
 /// body is not laid out while closed. Open or closed is remembered.
 fn fold(ui: &mut Ui, id: Id, header: impl FnOnce(&mut Ui), body: impl FnOnce(&mut Ui)) {
+    fold_open(ui, id, false, header, body);
+}
+
+/// [`fold`], open the first time it is shown if `default_open`.
+pub fn fold_open(
+    ui: &mut Ui,
+    id: Id,
+    default_open: bool,
+    header: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui),
+) {
     let palette = Palette::for_ui(ui);
-    let mut open = ui.data_mut(|data| data.get_persisted::<bool>(id)).unwrap_or(false);
+    let mut open = ui
+        .data_mut(|data| data.get_persisted::<bool>(id))
+        .unwrap_or(default_open);
     let row = ui
         .horizontal(|ui| {
             ui.set_width(ui.available_width());

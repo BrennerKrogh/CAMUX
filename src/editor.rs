@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 
 use crate::theme::Palette;
+use crate::workspace::WorkArea;
 
 /// Larger files open read-only: editing them would be slow.
 const MAX_EDITABLE: u64 = 2 * 1024 * 1024;
@@ -149,8 +150,153 @@ impl Editor {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
+    /// The editor, with the files each session has changed listed beside it.
+    pub fn ui(&mut self, ui: &mut Ui, sessions: &[WorkArea], active_session: Option<usize>) {
         let palette = Palette::for_ui(ui);
+        let mut pick = None;
+        egui::Panel::left("editor_sessions")
+            .resizable(true)
+            .default_size(220.0)
+            .size_range(140.0..=480.0)
+            .show(ui, |ui| {
+                pick = self.sessions(ui, &palette, sessions, active_session);
+            });
+        if let Some(path) = pick {
+            self.open(path);
+        }
+        egui::CentralPanel::default().show(ui, |ui| self.main(ui, &palette));
+    }
+
+    /// One fold per session, holding the files it changed, newest first.
+    /// Returns a file that was clicked.
+    fn sessions(
+        &self,
+        ui: &mut Ui,
+        palette: &Palette,
+        sessions: &[WorkArea],
+        active_session: Option<usize>,
+    ) -> Option<PathBuf> {
+        let mut pick = None;
+        let open_path = self.documents.get(self.active).map(|document| &document.path);
+        ui.label(RichText::new("Sessions").color(palette.text).strong());
+        ui.add_space(2.0);
+        if sessions.iter().all(|session| session.files.is_empty()) {
+            ui.label(
+                RichText::new("No session has changed a file yet.")
+                    .color(palette.text_secondary)
+                    .small(),
+            );
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("editor_sessions_scroll")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                for (index, session) in sessions.iter().enumerate() {
+                    // A plain shell with nothing edited has nothing to list.
+                    let agent = ["claude", "codex"]
+                        .iter()
+                        .any(|program| session.label.starts_with(program));
+                    if !agent && session.files.is_empty() {
+                        continue;
+                    }
+                    let id = ui.scope_id().with(("editor_session", index, &session.root));
+                    let title = session.topic.as_deref().unwrap_or(&session.label);
+                    let header = |ui: &mut Ui| {
+                        let mut text = RichText::new(format!("{} · {title}", index + 1))
+                            .color(palette.text);
+                        if active_session == Some(index) {
+                            text = text.strong();
+                        }
+                        ui.add(Label::new(text).truncate().selectable(false))
+                            .on_hover_text(session.header());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(session.files.len().to_string())
+                                    .color(palette.text_secondary)
+                                    .small(),
+                            );
+                        });
+                    };
+                    crate::tracker::panel::fold_open(ui, id, true, header, |ui| {
+                        if session.files.is_empty() {
+                            ui.label(
+                                RichText::new("No files changed")
+                                    .color(palette.text_secondary)
+                                    .small(),
+                            );
+                        }
+                        for file in &session.files {
+                            let name = file
+                                .file_name()
+                                .map_or_else(|| file.display().to_string(), |name| {
+                                    name.to_string_lossy().into_owned()
+                                });
+                            let folder = file
+                                .parent()
+                                .map(|parent| {
+                                    parent
+                                        .strip_prefix(&session.root)
+                                        .unwrap_or(parent)
+                                        .display()
+                                        .to_string()
+                                })
+                                .unwrap_or_default();
+                            let mut job = LayoutJob::default();
+                            let body = egui::TextStyle::Body.resolve(ui.style());
+                            job.append(
+                                &name,
+                                0.0,
+                                egui::TextFormat::simple(body.clone(), palette.text),
+                            );
+                            if !folder.is_empty() {
+                                job.append(
+                                    &folder,
+                                    6.0,
+                                    egui::TextFormat::simple(
+                                        FontId::proportional(body.size - 1.5),
+                                        palette.text_secondary,
+                                    ),
+                                );
+                            }
+                            let background = ui.painter().add(egui::Shape::Noop);
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            job.wrap.max_width = ui.available_width();
+                            let selected = open_path == Some(file);
+                            let row = ui
+                                .add(
+                                    Label::new(job)
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(file.display().to_string());
+                            let highlight = if selected {
+                                Some(ui.visuals().selection.bg_fill.gamma_multiply(0.3))
+                            } else if row.hovered() {
+                                Some(ui.visuals().widgets.hovered.weak_bg_fill)
+                            } else {
+                                None
+                            };
+                            if let Some(fill) = highlight {
+                                let rect = row.rect.expand2(egui::vec2(3.0, 1.0));
+                                ui.painter().set(
+                                    background,
+                                    egui::Shape::rect_filled(rect, 3.0, fill),
+                                );
+                            }
+                            if row.clicked() {
+                                pick = Some(file.clone());
+                            }
+                        }
+                    });
+                }
+            });
+        pick
+    }
+
+    fn main(&mut self, ui: &mut Ui, palette: &Palette) {
 
         if self.next_disk_check.is_none_or(|due| Instant::now() >= due) {
             self.next_disk_check = Some(Instant::now() + DISK_CHECK);
@@ -181,13 +327,13 @@ impl Editor {
             );
             return;
         }
-        self.tabs(ui, &palette);
+        self.tabs(ui, palette);
         ui.separator();
         self.active = self.active.min(self.documents.len() - 1);
         let document = &mut self.documents[self.active];
-        document_header(ui, &palette, document);
+        document_header(ui, palette, document);
         ui.separator();
-        body(ui, &palette, document);
+        body(ui, palette, document);
     }
 
     fn open_row(&mut self, ui: &mut Ui) {

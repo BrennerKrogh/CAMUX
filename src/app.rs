@@ -26,9 +26,9 @@ pub enum Menu {
 impl Menu {
     /// Toolbar order.
     const ALL: [Self; 5] = [
-        Self::CodeMap,
-        Self::Editor,
         Self::GitHub,
+        Self::Editor,
+        Self::CodeMap,
         Self::Tracker,
         Self::Diagnostics,
     ];
@@ -263,7 +263,8 @@ impl CamuxApp {
                     egui::pos2(area.left(), top),
                     egui::vec2(area.width(), GAP),
                 );
-                let line = egui::Rect::from_center_size(gap.center(), egui::vec2(area.width(), 1.0));
+                let line =
+                    egui::Rect::from_center_size(gap.center(), egui::vec2(area.width(), 1.0));
                 let drag = ui.interact(
                     gap,
                     ui.scope_id().with(("menu-divider", menu.title())),
@@ -301,7 +302,11 @@ impl CamuxApp {
         let scroll = || egui::ScrollArea::vertical().auto_shrink(false);
         match menu {
             Menu::CodeMap => self.code_map.ui(ui, &self.workspace),
-            Menu::Editor => self.editor.ui(ui),
+            Menu::Editor => {
+                let (sessions, active) = self.workspace.work_areas();
+                let active = sessions.iter().position(|session| session.pane == active);
+                self.editor.ui(ui, &sessions, active);
+            }
             Menu::GitHub => self.github.ui(ui, &self.workspace),
             Menu::Tracker => {
                 scroll().show(ui, |ui| {
@@ -393,11 +398,20 @@ impl eframe::App for CamuxApp {
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| {
+            // Holding Command shows each button's shortcut beside its name.
+            let command_held = ui.input(|input| input.modifiers.command);
+            let caption = |title: &str, shortcut: &str| {
+                if command_held {
+                    format!("{title}  {shortcut}")
+                } else {
+                    title.to_owned()
+                }
+            };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for menu in Menu::ALL.into_iter().rev() {
                     let shortcut = ui.ctx().format_shortcut(&menu.shortcut());
                     let button = ui
-                        .selectable_label(self.is_showing(menu), menu.title())
+                        .selectable_label(self.is_showing(menu), caption(menu.title(), &shortcut))
                         .on_hover_text(format!("Show or hide ({shortcut})"));
                     if button.clicked() {
                         self.toggle(menu, ui.ctx());
@@ -405,8 +419,9 @@ impl eframe::App for CamuxApp {
                 }
 
                 let shortcut = ui.ctx().format_shortcut(&NEXT_THEME);
+                let title = format!("Theme: {}", self.theme.name());
                 let button = ui
-                    .button(format!("Theme: {}", self.theme.name()))
+                    .button(caption(&title, &shortcut))
                     .on_hover_text(format!("Next theme ({shortcut})"));
                 if button.clicked() {
                     self.next_theme(ui.ctx());
@@ -704,11 +719,21 @@ mod tests {
             })
             .count();
         assert_eq!(files, 2, "both module children must be on the canvas");
+        let shapes = &harness.output().shapes;
+        let file = shapes
+            .iter()
+            .rposition(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "mod.rs"
+                && text.galley.mesh_bounds.min.x < 0.0)
+            })
+            .unwrap();
+        let dots = shapes
+            .iter()
+            .position(|shape| matches!(&shape.shape, egui::Shape::Circle(dot) if dot.radius == 1.1))
+            .unwrap();
         assert!(
-            harness.output().shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Circle(dot) if dot.radius == 1.1)
-            }),
-            "the parent folders should have dotted outlines"
+            dots > file,
+            "folder outlines should draw in front of the file cards"
         );
         assert!(
             harness.output().shapes.windows(3).any(|labels| {
@@ -729,6 +754,39 @@ mod tests {
             "the file face should show a title, wrapped text and a right-aligned metadata footer"
         );
 
+        let page_text = |harness: &Harness<'_, CamuxApp>| {
+            harness
+                .output()
+                .shapes
+                .windows(3)
+                .find_map(|labels| {
+                    let (
+                        egui::Shape::Text(title),
+                        egui::Shape::Text(body),
+                        egui::Shape::Text(footer),
+                    ) = (&labels[0].shape, &labels[1].shape, &labels[2].shape)
+                    else {
+                        return None;
+                    };
+                    if title.galley.text() != "mod.rs" || body.galley.text() != description {
+                        return None;
+                    }
+                    let fingerprint = |text: &egui::epaint::TextShape| {
+                        text.galley
+                            .rows
+                            .iter()
+                            .map(|row| row.glyphs.iter().map(|glyph| glyph.chr).collect::<String>())
+                            .collect::<Vec<_>>()
+                    };
+                    let glyph = &body.galley.rows[0].visuals.mesh.vertices;
+                    Some((
+                        [fingerprint(title), fingerprint(body), fingerprint(footer)],
+                        glyph[0].pos.distance(glyph[1].pos),
+                    ))
+                })
+                .unwrap()
+        };
+        let (initial_rows, initial_glyph) = page_text(&harness);
         let anchor = location(&harness, "code_map", true).unwrap();
         let before = location(&harness, "workspace", true)
             .unwrap()
@@ -752,6 +810,10 @@ mod tests {
                 < 8.0
         );
         assert!(after > before + 5.0);
+        let (zoomed_rows, zoomed_glyph) = page_text(&harness);
+        assert_eq!(zoomed_rows, initial_rows);
+        assert!((zoomed_glyph - initial_glyph).abs() < 0.01);
+
         harness.get_by_label("Reset view").click();
         harness.run();
 
@@ -775,6 +837,7 @@ mod tests {
         harness.run();
         let rotated = location(&harness, "code_map", true).unwrap();
         assert!(rotated.distance(module) > 5.0);
+        assert_eq!(page_text(&harness).0, initial_rows);
         assert!(harness.query_by_label("Close details").is_none());
         click(&mut harness, rotated);
         assert_eq!(location(&harness, "code_map", true), Some(rotated));
