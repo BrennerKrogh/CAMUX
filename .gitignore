@@ -1,0 +1,4 @@
+.DS_Store
+/.cargo/config.toml
+/target/
+/camux.app/
