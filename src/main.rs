@@ -6,6 +6,7 @@ mod fonts;
 mod format;
 mod github;
 mod inkling;
+mod slack;
 mod terminal;
 mod theme;
 mod tracker;

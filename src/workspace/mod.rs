@@ -5,15 +5,20 @@
 
 mod layout;
 mod process;
+mod set;
 mod state;
+mod suggest;
+mod tiles;
+mod windows;
 mod work;
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -23,14 +28,19 @@ use eframe::egui::{
 
 use crate::github::PullRequest;
 use crate::inkling::{self, Inkling};
+use crate::slack::Pin as SlackPin;
 use crate::terminal::{self, Launch, Session};
 use crate::theme::Palette;
 use crate::tracker::Recap;
 use layout::{Direction, Divider, Node, PaneId, Toward};
 use process::Resume;
-use state::{SavedPane, SavedState};
+use state::{SavedMenu, SavedPane, SavedState, SavedWindow};
+use tiles::Tile;
 
 pub use process::directory as process_directory;
+pub use set::Workspaces;
+pub use tiles::{MenuArea, placeholder};
+pub use windows::{MAIN, viewport_id};
 
 /// Width of the line between panes.
 const DIVIDER: f32 = 1.0;
@@ -43,6 +53,9 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 const RESUME_GRACE: Duration = Duration::from_secs(60);
 /// A terminal with no new output for this long is taken to have settled.
 const STEADY_AFTER: Duration = Duration::from_secs(4);
+/// The least time between two summaries of one terminal. A session that
+/// keeps printing in short bursts would otherwise keep the model running.
+const REVIEW_GAP: Duration = Duration::from_secs(30);
 /// How much of a session the model is shown. More lines mean a slower
 /// summary: the model reads roughly a hundred tokens a second.
 const REVIEW_LINES: usize = 80;
@@ -59,6 +72,10 @@ const PULL_REQUEST_LINES: usize = 400;
 const PULL_REQUEST_SCAN_INTERVAL: Duration = Duration::from_millis(350);
 /// Height of the single row above each terminal.
 const HEADER_ROW: f32 = 16.0;
+/// Height of the row of suggestions above a coding agent.
+const SUGGESTION_ROW: f32 = 18.0;
+/// Height of a pane's whole header: the row and the space around it.
+const PANE_HEADER: f32 = HEADER_ROW + 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -91,9 +108,12 @@ struct Pane {
     restoring: Option<(Resume, Instant)>,
     review: Review,
     pull_requests: Vec<PullRequest>,
+    slack_pins: Vec<SlackPin>,
     pull_request_scan: Option<(u64, Instant)>,
     /// Whether the terminal had keyboard focus last frame.
     had_focus: bool,
+    /// What to send the agent next, when one runs here.
+    suggest: suggest::Suggestions,
 }
 
 impl Pane {
@@ -158,14 +178,18 @@ struct Review {
     /// Fingerprint of the text the latest request was about, so unchanged
     /// text is not summarized twice.
     reviewed: Option<u64>,
+    /// When the latest summary was asked for.
+    asked: Option<Instant>,
 }
 
 /// Everything a save needs from the live workspace. Working out what each
 /// pane runs is left for a background thread.
 struct Capture {
     active: PaneId,
-    layout: Node,
+    layout: Option<Node>,
     panes: Vec<CapturedPane>,
+    menus: Vec<SavedMenu>,
+    windows: Vec<SavedWindow>,
 }
 
 /// What a pane is running and where it has been working, for its header and
@@ -180,13 +204,15 @@ pub struct WorkArea {
     /// The folder under `root` holding the file last worked on; `root`
     /// itself if none is known yet.
     pub folder: PathBuf,
-    /// When `folder` last changed.
+    /// When the working folder or recorded edits last changed.
     pub since: Instant,
     /// What the session is doing, as the model last titled it. Filled in
     /// by [`Workspace::work_areas`].
     pub topic: Option<String>,
     /// Files the agent has changed, most recent first.
     pub files: Vec<PathBuf>,
+    /// Where the agent's conversation is recorded, if found.
+    pub transcript: Option<work::Transcript>,
 }
 
 impl WorkArea {
@@ -210,10 +236,18 @@ struct CapturedPane {
     /// Used if nothing resumable is found running.
     fallback: Option<Resume>,
     pull_requests: Vec<String>,
+    slack_pins: Vec<SlackPin>,
+}
+
+/// What in a workspace wants the user's attention.
+#[derive(Clone, Copy, Default)]
+pub struct Attention {
+    pub finished: bool,
+    pub needs_input: bool,
 }
 
 /// The start time distinguishes a restarted terminal from its predecessor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionKey(PaneId, Instant);
 
 pub struct GitHubSession {
@@ -260,20 +294,24 @@ impl Capture {
                                 codex_sessions: &codex,
                             };
                             let files = agent
-                                .map(|agent| work::edited_files(&agent, &root, &logs))
+                                .as_ref()
+                                .map(|agent| work::edited_files(agent, &root, &logs))
                                 .unwrap_or_default();
+                            let transcript = agent
+                                .as_ref()
+                                .and_then(|agent| work::transcript(agent, &root, &logs));
                             let folder = work::latest_folder(&root, &files, &pane.screen)
                                 .unwrap_or_else(|| root.clone());
-                            (label, root, folder, files)
+                            (label, root, folder, files, transcript)
                         },
                     );
                     let mut areas = areas.lock().unwrap();
                     match area {
-                        Some((label, root, folder, files)) => {
-                            // Keep the time of the last real move.
+                        Some((label, root, folder, files, transcript)) => {
+                            // Keep the last activity time when nothing has changed.
                             let since = areas
                                 .get(&pane.id)
-                                .filter(|known| known.folder == folder)
+                                .filter(|known| known.folder == folder && known.files == files)
                                 .map_or_else(Instant::now, |known| known.since);
                             areas.insert(
                                 pane.id,
@@ -285,6 +323,7 @@ impl Capture {
                                     since,
                                     topic: None,
                                     files,
+                                    transcript,
                                 },
                             );
                         }
@@ -298,10 +337,13 @@ impl Capture {
                         directory: foreground.directory,
                         resume: foreground.resume.or(pane.fallback),
                         pull_requests: pane.pull_requests,
+                        slack_pins: pane.slack_pins,
                     }
                 })
                 .collect();
         SavedState::new(self.active, self.layout, panes)
+            .with_menus(self.menus)
+            .with_windows(self.windows)
     }
 }
 
@@ -316,15 +358,13 @@ pub struct Workspace {
     next_id: u32,
     /// Why the last attempt to start a program failed.
     error: Option<String>,
-    /// Where each pane was drawn last frame, for moving focus by direction.
-    rects: Vec<(PaneId, Rect)>,
     /// Where the workspace is saved. `None` turns saving and restoring off.
     state_file: Option<PathBuf>,
     /// Where Claude Code records its running sessions.
     claude_sessions: PathBuf,
     next_save: Instant,
-    /// Set while a background save is running.
-    saving: Arc<AtomicBool>,
+    /// The background save, joined before a synchronous write.
+    saving: RefCell<Option<JoinHandle<()>>>,
     /// The model that writes the reviews. `None` leaves reviews off.
     inkling: Option<Inkling>,
     /// What each pane is running and where it has been working. Refreshed
@@ -332,6 +372,22 @@ pub struct Workspace {
     areas: Arc<Mutex<HashMap<PaneId, WorkArea>>>,
     /// New summaries, waiting to be collected for the tracker.
     recaps: Vec<Recap>,
+    /// The menus placed among the terminals, showing or closed.
+    tiles: Vec<Tile>,
+    /// Windows besides the main one.
+    windows: Vec<windows::Window>,
+    /// What each window showed last frame.
+    frames: HashMap<u32, windows::Frame>,
+    /// The windows drawn this frame so far.
+    drawn: HashSet<u32>,
+    /// The window that should have the keyboard, after it moved there.
+    raise: Option<u32>,
+    /// The menu the selection is in, when it is not in a terminal.
+    selected_menu: Option<crate::app::Menu>,
+    /// The terminal or menu being dragged to a new place.
+    drag: Option<windows::Drag>,
+    /// A pull request clicked in a pane's header, for the GitHub menu.
+    opened_pull_request: Option<PullRequest>,
 }
 
 impl Workspace {
@@ -347,10 +403,18 @@ impl Workspace {
             areas: Arc::default(),
             inkling,
             recaps: Vec::new(),
+            tiles: Vec::new(),
+            windows: Vec::new(),
+            frames: HashMap::new(),
+            drawn: HashSet::new(),
+            raise: None,
+            selected_menu: None,
+            drag: None,
+            opened_pull_request: None,
             state_file,
             claude_sessions,
             next_save: Instant::now() + SAVE_INTERVAL,
-            saving: Arc::new(AtomicBool::new(false)),
+            saving: RefCell::default(),
             launch,
             panes: Vec::new(),
             layout: None,
@@ -358,8 +422,14 @@ impl Workspace {
             mode: Mode::Normal,
             next_id: 1,
             error: None,
-            rects: Vec::new(),
         }
+    }
+
+    /// Makes this workspace's pane ids start at `id`, so that they differ
+    /// from those of every other workspace.
+    pub fn with_first_id(mut self, id: u32) -> Self {
+        self.next_id = id;
+        self
     }
 
     /// Rebuilds the saved workspace if there is one; otherwise opens a
@@ -369,7 +439,7 @@ impl Workspace {
             return;
         }
         if let Some(id) = self.spawn_pane(ctx) {
-            self.layout = Some(Node::Pane(id));
+            self.place(id);
             self.active = id;
         }
     }
@@ -381,7 +451,20 @@ impl Workspace {
         let Some(saved) = self.state_file.as_deref().and_then(state::load) else {
             return false;
         };
-        let mut layout = Some(saved.layout);
+        // Items that could not be brought back, to take out of the layouts.
+        let mut lost = Vec::new();
+        self.tiles.clear();
+        for saved in saved.menus {
+            match crate::app::Menu::from_key(&saved.menu) {
+                Some(menu) => self.tiles.push(Tile {
+                    id: saved.id,
+                    menu,
+                    hidden: saved.hidden,
+                }),
+                // A menu this build does not have.
+                None => lost.push(saved.id),
+            }
+        }
         for pane in saved.panes {
             let directory = pane.directory.filter(|directory| directory.is_dir());
             // Resuming in the wrong directory would not find the conversation.
@@ -405,25 +488,58 @@ impl Workspace {
                             .iter()
                             .filter_map(|url| PullRequest::in_text(url).next())
                             .collect(),
+                        slack_pins: pane.slack_pins,
                         pull_request_scan: None,
                         had_focus: false,
+                        suggest: suggest::Suggestions::default(),
                     });
                 }
                 Err(error) => {
                     self.error = Some(error.to_string());
-                    layout = layout.and_then(|layout| layout.without(pane.id));
+                    lost.push(pane.id);
                 }
             }
         }
-        let Some(layout) = layout else {
+        if self.panes.is_empty() {
+            self.tiles.clear();
             return false;
+        }
+        let strip = |layout: Option<Node>| {
+            lost.iter()
+                .fold(layout, |layout, id| layout.and_then(|layout| layout.without(*id)))
         };
+        self.layout = strip(saved.layout);
+        self.windows = saved
+            .windows
+            .into_iter()
+            .filter_map(|saved| {
+                Some(windows::Window {
+                    key: saved.key,
+                    layout: Some(strip(Some(saved.layout))?),
+                    frame: saved.frame.map(|[x, y, width, height]| {
+                        Rect::from_min_size(pos2(x, y), vec2(width, height))
+                    }),
+                    opened: None,
+                })
+            })
+            .collect();
 
-        self.next_id = layout.max_id() + 1;
-        self.active = if self.panes.iter().any(|pane| pane.id == saved.active) {
+        self.next_id = self
+            .all_layouts()
+            .map(Node::max_id)
+            .chain(self.windows.iter().map(|window| window.key))
+            .max()
+            .unwrap_or(0)
+            .max(self.next_id.saturating_sub(1))
+            + 1;
+        if self.layout.is_none() {
+            self.set_layout(MAIN, None);
+        }
+        let order = self.terminal_order();
+        self.active = if order.contains(&saved.active) {
             saved.active
         } else {
-            layout.panes()[0]
+            order[0]
         };
         // Every new session asks for the keyboard; only the active one gets it.
         for pane in &mut self.panes {
@@ -431,15 +547,115 @@ impl Workspace {
                 pane.session.cancel_focus();
             }
         }
-        self.layout = Some(layout);
         true
     }
 
     /// Writes the workspace to disk now. For when the app is about to quit.
     pub fn save_now(&self) {
+        if let Some(save) = self.saving.borrow_mut().take() {
+            let _ = save.join();
+        }
         if let (Some(path), Some(capture)) = (&self.state_file, self.capture()) {
             let _ = state::save(path, &capture.resolve(&self.claude_sessions, &self.areas));
         }
+    }
+
+    /// Takes the workspace off screen or brings it back. Its programs keep
+    /// running either way.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        for pane in &mut self.panes {
+            pane.session.set_hidden(hidden);
+            // Coming back to a pane counts as selecting it again.
+            pane.had_focus = false;
+        }
+        if hidden {
+            self.mode = Mode::Normal;
+            self.drag = None;
+            self.forget_opened_windows();
+        } else {
+            self.take_keyboard();
+        }
+    }
+
+    /// Moves the keyboard to the next pane, or the previous one, wrapping at
+    /// the ends. Panes are taken left to right; those in the same column,
+    /// top to bottom.
+    pub fn cycle_pane(&mut self, forward: bool) {
+        let order = self.visiting_order();
+        let Some(position) = order.iter().position(|id| *id == self.active) else {
+            return;
+        };
+        let step = if forward { 1 } else { order.len() - 1 };
+        self.focus(order[(position + step) % order.len()]);
+        self.mode = Mode::Normal;
+        self.save_soon();
+    }
+
+    /// Panes running a coding agent, with the folder each runs in and its
+    /// conversation.
+    fn agent_roots(&self) -> HashMap<PaneId, suggest::Agent> {
+        self.areas
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|area| area.label.starts_with("claude") || area.label.starts_with("codex"))
+            .map(|area| {
+                let agent = suggest::Agent {
+                    root: area.root.clone(),
+                    transcript: area.transcript.clone(),
+                };
+                (area.pane, agent)
+            })
+            .collect()
+    }
+
+    /// Cmd+W, Cmd+E or Cmd+R: sends the active session's suggestion in that
+    /// place. Not while a menu has the selection, where the keys could be
+    /// meant for it.
+    pub fn use_suggestion(&mut self, index: usize) {
+        if self.selected_menu.is_none() {
+            self.send_suggestion(self.active, index);
+        }
+    }
+
+    /// Types suggestion `index` into pane `id` and sends it.
+    fn send_suggestion(&mut self, id: PaneId, index: usize) {
+        let Some(pane) = self.pane_mut(id) else {
+            return;
+        };
+        let Some(text) = pane.suggest.list.get(index).cloned() else {
+            return;
+        };
+        pane.session.paste(&text);
+        pane.session.write(&b"\r"[..]);
+        pane.session.note_interaction();
+        self.focus(id);
+    }
+
+    /// Gives the keyboard back to the active pane.
+    pub fn take_keyboard(&mut self) {
+        self.focus(self.active);
+    }
+
+    /// Handles what the terminals reported while the workspace is off
+    /// screen; drawing does this for the one that is showing.
+    pub fn poll_hidden(&mut self, ctx: &egui::Context, palette: &Palette) {
+        for pane in &mut self.panes {
+            pane.session.poll(ctx, palette);
+        }
+    }
+
+    /// Whether any session finished a task the user has not looked at, and
+    /// whether any is waiting for an answer.
+    pub fn attention(&self) -> Attention {
+        Attention {
+            finished: self.panes.iter().any(|pane| pane.review.finished),
+            needs_input: self.panes.iter().any(|pane| pane.review.needs_input),
+        }
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.panes.len()
     }
 
     /// Background upkeep: saving and reviews. Call from the app's logic
@@ -469,10 +685,15 @@ impl Workspace {
         };
         // How soon the next terminal could settle.
         let mut wake: Option<Duration> = None;
+        let agents = self.agent_roots();
 
         for pane in &mut self.panes {
+            if pane.suggest.poll() {
+                ctx.request_repaint();
+            }
             let review = &mut pane.review;
-            // Typing or clicking in the pane answers both flags.
+            // Typing or clicking in the pane answers both flags. The
+            // suggestions stay until new ones replace them.
             let input = pane.session.input_stamp();
             if input != review.seen_input {
                 review.seen_input = input;
@@ -509,8 +730,11 @@ impl Workspace {
                 continue;
             }
             let idle = pane.session.idle_for();
-            if idle < STEADY_AFTER {
-                let remaining = STEADY_AFTER - idle;
+            let since_asked = review.asked.map_or(REVIEW_GAP, |asked| asked.elapsed());
+            if idle < STEADY_AFTER || since_asked < REVIEW_GAP {
+                let remaining = STEADY_AFTER
+                    .saturating_sub(idle)
+                    .max(REVIEW_GAP.saturating_sub(since_asked));
                 wake = Some(wake.map_or(remaining, |wake| wake.min(remaining)));
                 continue;
             }
@@ -537,6 +761,10 @@ impl Workspace {
             let fingerprint = hasher.finish();
             if review.reviewed != Some(fingerprint) {
                 review.reviewed = Some(fingerprint);
+                review.asked = Some(Instant::now());
+                if let Some(agent) = agents.get(&pane.id) {
+                    pane.suggest.request(inkling, &text, agent);
+                }
                 review.pending = Some(inkling.summarize(text));
             }
         }
@@ -547,6 +775,11 @@ impl Workspace {
     }
 
     /// Summaries written since the last call.
+    /// The pull request last clicked in a pane's header, once.
+    pub fn take_opened_pull_request(&mut self) -> Option<PullRequest> {
+        self.opened_pull_request.take()
+    }
+
     pub fn take_recaps(&mut self) -> Vec<Recap> {
         std::mem::take(&mut self.recaps)
     }
@@ -556,7 +789,7 @@ impl Workspace {
     /// pane is given separately, to break ties between equally recent moves.
     pub fn work_areas(&self) -> (Vec<WorkArea>, PaneId) {
         let areas = self.areas.lock().unwrap();
-        let order = self.layout.as_ref().map(Node::panes).unwrap_or_default();
+        let order = self.terminal_order();
         let listed = order
             .iter()
             .filter_map(|id| {
@@ -574,7 +807,7 @@ impl Workspace {
 
     pub fn github_sessions(&self) -> Vec<GitHubSession> {
         let areas = self.areas.lock().unwrap();
-        let order = self.layout.as_ref().map(Node::panes).unwrap_or_default();
+        let order = self.terminal_order();
         order
             .into_iter()
             .enumerate()
@@ -605,6 +838,34 @@ impl Workspace {
         }
     }
 
+    pub fn active_slack_session(&self) -> Option<(SessionKey, &[SlackPin])> {
+        let pane = self.panes.iter().find(|pane| pane.id == self.active)?;
+        Some((
+            SessionKey(pane.id, pane.session.started_at()),
+            &pane.slack_pins,
+        ))
+    }
+
+    pub fn toggle_slack_pin(&mut self, pin: SlackPin) {
+        let Some(pane) = self.pane_mut(self.active) else {
+            return;
+        };
+        if let Some(index) = pane.slack_pins.iter().position(|saved| saved == &pin) {
+            pane.slack_pins.remove(index);
+        } else {
+            pane.slack_pins.insert(0, pin);
+        }
+        self.save_soon();
+    }
+
+    /// The pane that has, or last had, the keyboard.
+    pub fn active_pane(&self) -> Option<PaneId> {
+        self.panes
+            .iter()
+            .any(|pane| pane.id == self.active)
+            .then_some(self.active)
+    }
+
     pub fn active_foreground_pid(&self) -> Option<u32> {
         self.panes
             .iter()
@@ -629,20 +890,19 @@ impl Workspace {
         if now >= self.next_save {
             self.next_save = now + SAVE_INTERVAL;
             // Skip this round if the previous save is still running.
-            if !self.saving.swap(true, Ordering::AcqRel) {
-                match self.capture() {
-                    Some(capture) => {
-                        let saving = Arc::clone(&self.saving);
-                        let claude_sessions = self.claude_sessions.clone();
-                        let areas = Arc::clone(&self.areas);
-                        std::thread::spawn(move || {
-                            let state = capture.resolve(&claude_sessions, &areas);
-                            let _ = state::save(&path, &state);
-                            saving.store(false, Ordering::Release);
-                        });
-                    }
-                    None => self.saving.store(false, Ordering::Release),
-                }
+            if self
+                .saving
+                .get_mut()
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished)
+                && let Some(capture) = self.capture()
+            {
+                let claude_sessions = self.claude_sessions.clone();
+                let areas = Arc::clone(&self.areas);
+                *self.saving.get_mut() = Some(std::thread::spawn(move || {
+                    let state = capture.resolve(&claude_sessions, &areas);
+                    let _ = state::save(&path, &state);
+                }));
             }
         }
         ctx.request_repaint_after(self.next_save.saturating_duration_since(now));
@@ -651,7 +911,27 @@ impl Workspace {
     /// The live workspace as a save would see it, or `None` with no panes
     /// open (the last saved state is then left alone).
     fn capture(&self) -> Option<Capture> {
-        let layout = self.layout.clone()?;
+        if self.panes.is_empty() {
+            return None;
+        }
+        let mut layout = self.layout.clone();
+        // An empty place is not worth keeping.
+        while let Some(vacant) = layout.as_ref().and_then(|layout| self.vacant_in(layout)) {
+            layout = layout.and_then(|layout| layout.without(vacant));
+        }
+        let windows = self
+            .windows
+            .iter()
+            .filter_map(|window| {
+                Some(SavedWindow {
+                    key: window.key,
+                    layout: window.layout.clone()?,
+                    frame: window
+                        .frame
+                        .map(|rect| [rect.left(), rect.top(), rect.width(), rect.height()]),
+                })
+            })
+            .collect();
         let panes = self
             .panes
             .iter()
@@ -660,6 +940,7 @@ impl Workspace {
                 foreground: pane.session.foreground_pid(),
                 screen: pane.session.recent_text(WORK_LINES),
                 pull_requests: pane.saved_pull_requests(),
+                slack_pins: pane.slack_pins.clone(),
                 fallback: pane
                     .restoring
                     .as_ref()
@@ -671,6 +952,8 @@ impl Workspace {
             active: self.active,
             layout,
             panes,
+            menus: self.saved_menus(),
+            windows,
         })
     }
 
@@ -691,60 +974,163 @@ impl Workspace {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
+    /// Draws the main window's terminals and the frames of the menus placed
+    /// among them. Returns where each menu's content goes, for the caller to
+    /// fill in.
+    pub fn ui(&mut self, ui: &mut Ui) -> Vec<MenuArea> {
+        self.ui_window(ui, MAIN)
+    }
+
+    /// As [`Self::ui`], for any window.
+    pub fn ui_window(&mut self, ui: &mut Ui, window: u32) -> Vec<MenuArea> {
         for command in self.read_commands(ui.ctx()) {
             self.apply(command, ui.ctx());
             self.save_soon();
         }
-        self.close_ended_panes();
+        if window == MAIN {
+            self.close_ended_panes();
+            self.keep_a_place_for_a_terminal();
+        }
 
-        let Some(layout) = &self.layout else {
-            self.empty_state(ui);
-            return;
+        let Some(layout) = self.layout_of(window) else {
+            if window == MAIN {
+                self.empty_state(ui, false);
+            }
+            return Vec::new();
         };
 
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
-        let (rects, dividers) = layout.arrange(area, DIVIDER);
-        let several = rects.len() > 1;
+        let tiles = &self.tiles;
+        let (rects, dividers) = layout.arrange_shown(area, DIVIDER, &|id| {
+            !tiles.iter().any(|tile| tile.id == id && tile.hidden)
+        });
+        // The mark says where the selection is: worth showing once there is
+        // more than one place it could be.
+        let marked = self.selected_menu.is_none() && self.visible_item_count() > 1;
+        // Only the window with the keyboard decides which pane is active;
+        // a pane keeps focus within its own window when another has it.
+        let window_focused = ui.input(|input| input.focused);
         let model_loading = self
             .inkling
             .as_ref()
             .is_some_and(|inkling| inkling.status().state == inkling::State::Loading);
 
         let mut restart = None;
+        let mut used_suggestion = None;
+        let agents = self.agent_roots();
+        let mut areas = Vec::new();
+        let mut handles = Vec::new();
+        let mut terminal_rects = Vec::new();
+        let mut tile_rects = Vec::new();
+        let mut closed_menu = None;
         for &(id, rect) in &rects {
-            let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) else {
+            let menu = self.tiles.iter().find(|tile| tile.id == id);
+            if let Some(menu) = menu.map(|tile| tile.menu) {
+                let selected = self.selected_menu == Some(menu);
+                let frame = tiles::menu_frame(ui, id, menu, rect, selected);
+                handles.push((id, frame.handle));
+                if frame.close {
+                    closed_menu = Some(menu);
+                }
+                if let Some(rect) = frame.body {
+                    areas.push(MenuArea { menu, rect });
+                }
+                tile_rects.push((menu, rect));
                 continue;
-            };
+            }
             let builder = UiBuilder::new()
                 .max_rect(rect)
                 .id_salt(("pane", id))
                 .layout(Layout::top_down(Align::Min));
+            if !self.is_terminal(id) {
+                // An empty place, where a session can be started.
+                let mut place = ui.new_child(builder);
+                place.set_clip_rect(rect.intersect(ui.clip_rect()));
+                self.empty_state(&mut place, true);
+                continue;
+            }
+            // What the pane is dragged by: its header. Under the header's own
+            // widgets, so those still get their clicks.
+            let grip = Rect::from_min_size(
+                rect.min,
+                vec2(rect.width(), PANE_HEADER.min(rect.height())),
+            );
+            let handle = ui.interact(
+                grip,
+                ui.scope_id().with(("grip", id)),
+                Sense::click_and_drag(),
+            );
+            if handle.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            handles.push((id, handle));
+            terminal_rects.push((id, rect));
+            let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) else {
+                continue;
+            };
             let mut pane_ui = ui.new_child(builder);
             pane_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
 
-            let highlighted = several && self.active == id;
-            let shown = show_pane(&mut pane_ui, pane, highlighted, model_loading);
+            let highlighted = marked && self.active == id;
+            let agent = agents.contains_key(&id);
+            let shown = show_pane(&mut pane_ui, pane, highlighted, model_loading, agent);
+            if let Some(index) = shown.used_suggestion {
+                used_suggestion = Some((id, index));
+            }
             // Selecting a pane is enough to acknowledge that its task ended.
             if shown.focused && !pane.had_focus {
                 pane.review.finished = false;
             }
             pane.had_focus = shown.focused;
-            if shown.focused {
+            if shown.focused && window_focused {
                 self.active = id;
             }
             if shown.restart {
                 restart = Some(id);
             }
+            if let Some(pr) = shown.opened_pull_request {
+                self.opened_pull_request = Some(pr);
+            }
+        }
+        if let Some((id, index)) = used_suggestion {
+            self.send_suggestion(id, index);
         }
         // After the panes, so a divider wins the pointer where it overlaps one.
         self.show_dividers(ui, &dividers);
-        self.rects = rects;
+        let (pointer, button_down, screen) = ui.input(|input| {
+            (
+                input.pointer.latest_pos(),
+                input.pointer.any_down(),
+                input.viewport().inner_rect,
+            )
+        });
+        self.record_frame(
+            ui,
+            window,
+            windows::Frame {
+                screen,
+                area,
+                items: rects,
+                terminals: terminal_rects,
+                menus: tile_rects,
+                pointer,
+                button_down,
+            },
+        );
 
         if let Some(id) = restart {
             self.restart(id, ui.ctx());
         }
+        if let Some(menu) = closed_menu {
+            self.hide_menu(menu);
+        }
+        self.note_handles(window, &handles);
+        self.paint_drag(ui, window);
+        if self.drag.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        areas
     }
 
     /// Takes the keys meant for the workspace out of this frame's input and
@@ -768,17 +1154,21 @@ impl Workspace {
         match command {
             Command::Split(direction) => self.split(direction, ctx),
             Command::Rotate => {
-                if let Some(layout) = &mut self.layout {
-                    layout.rotate_around(self.active);
+                let active = self.active;
+                if let Some(window) = self.window_of(active)
+                    && let Some(layout) = self.layout_of_mut(window)
+                {
+                    layout.rotate_around(active);
                 }
             }
             Command::Focus(toward) => {
-                if let Some(id) = layout::neighbor(&self.rects, self.active, toward) {
+                let rects = self.terminal_rects_near(self.active);
+                if let Some(id) = layout::neighbor(&rects, self.active, toward) {
                     self.focus(id);
                 }
             }
             Command::FocusNext => {
-                let order = self.layout.as_ref().map(Node::panes).unwrap_or_default();
+                let order = self.terminal_order();
                 if let Some(position) = order.iter().position(|&id| id == self.active) {
                     self.focus(order[(position + 1) % order.len()]);
                 }
@@ -799,13 +1189,13 @@ impl Workspace {
         };
         let split = self.take_id();
         let target = self.active;
+        let window = self.window_of(target).unwrap_or(MAIN);
         let placed = self
-            .layout
-            .as_mut()
+            .layout_of_mut(window)
             .is_some_and(|layout| layout.split(target, id, split, direction));
         if !placed {
-            // Nothing to split: the new pane becomes the whole workspace.
-            self.layout = Some(Node::Pane(id));
+            // No terminal to split: the new pane takes the empty place.
+            self.place(id);
         }
         self.active = id;
     }
@@ -821,8 +1211,10 @@ impl Workspace {
                     restoring: None,
                     review: Review::default(),
                     pull_requests: Vec::new(),
+                    slack_pins: Vec::new(),
                     pull_request_scan: None,
                     had_focus: false,
+                    suggest: suggest::Suggestions::default(),
                 });
                 self.error = None;
                 Some(id)
@@ -852,9 +1244,11 @@ impl Workspace {
 
     /// Closes a pane, ending its program, and moves focus to a remaining one.
     fn close(&mut self, id: PaneId) {
-        let order = self.layout.as_ref().map(Node::panes).unwrap_or_default();
+        let order = self.terminal_order();
         self.panes.retain(|pane| pane.id != id);
-        self.layout = self.layout.take().and_then(|layout| layout.without(id));
+        // With no terminal left, an empty place is kept for the next one.
+        self.remove_item(id);
+        self.keep_a_place_for_a_terminal();
 
         if self.active == id {
             let position = order.iter().position(|&pane| pane == id).unwrap_or(0);
@@ -892,6 +1286,7 @@ impl Workspace {
         if let Some(pane) = self.pane_mut(id) {
             pane.session.focus();
             self.active = id;
+            self.raise = self.window_of(id);
         }
     }
 
@@ -920,14 +1315,16 @@ impl Workspace {
             }
             if response.dragged()
                 && let Some(pointer) = response.interact_pointer_pos()
-                && let Some(layout) = &mut self.layout
             {
                 let area = divider.area;
                 let ratio = match divider.direction {
                     Direction::Right => (pointer.x - area.left()) / area.width(),
                     Direction::Down => (pointer.y - area.top()) / area.height(),
                 };
-                layout.set_ratio(divider.split, ratio);
+                // Split ids are unique across windows.
+                for layout in self.all_layouts_mut() {
+                    layout.set_ratio(divider.split, ratio);
+                }
             }
             if response.drag_stopped() {
                 self.save_soon();
@@ -936,7 +1333,9 @@ impl Workspace {
         }
     }
 
-    fn empty_state(&mut self, ui: &mut Ui) {
+    /// What shows where there is no terminal. `vacant` is an empty place in
+    /// a layout; otherwise nothing has been started at all.
+    fn empty_state(&mut self, ui: &mut Ui, vacant: bool) {
         let palette = Palette::for_ui(ui);
         let mut start = false;
         ui.vertical_centered(|ui| {
@@ -949,17 +1348,20 @@ impl Workspace {
             start = ui.button("New session").clicked();
         });
         if start {
-            self.start(ui.ctx());
+            if vacant {
+                if let Some(id) = self.spawn_pane(ui.ctx()) {
+                    self.place(id);
+                    self.focus(id);
+                }
+            } else {
+                self.start(ui.ctx());
+            }
         }
     }
 }
 
 #[cfg(test)]
 impl Workspace {
-    pub fn pane_count(&self) -> usize {
-        self.panes.len()
-    }
-
     /// Sessions in layout order.
     pub fn sessions(&self) -> Vec<&Session> {
         let order = self.layout.as_ref().map(Node::panes).unwrap_or_default();
@@ -1142,6 +1544,10 @@ struct Shown {
     focused: bool,
     /// The user asked to run the program again.
     restart: bool,
+    /// The header's pull request was clicked.
+    opened_pull_request: Option<PullRequest>,
+    /// One of the suggestions was clicked.
+    used_suggestion: Option<usize>,
 }
 
 /// A fresh prompt or a line or two of output is not worth the model's time.
@@ -1154,12 +1560,20 @@ fn is_worth_reviewing(text: &str) -> bool {
 /// One pane: the strip that carries the Inkling review of the session, then
 /// the terminal. `highlighted` marks the active pane among several;
 /// `model_loading` says the model is still being read into memory.
-fn show_pane(ui: &mut Ui, pane: &mut Pane, highlighted: bool, model_loading: bool) -> Shown {
+fn show_pane(
+    ui: &mut Ui,
+    pane: &mut Pane,
+    highlighted: bool,
+    model_loading: bool,
+    agent: bool,
+) -> Shown {
     let palette = Palette::for_ui(ui);
     ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
     let session = &pane.session;
     let review = &pane.review;
     let mut restart = false;
+    let mut opened_pull_request = None;
+    let mut used_suggestion = None;
 
     let header = egui::Frame::new()
         .fill(palette.surface)
@@ -1179,10 +1593,16 @@ fn show_pane(ui: &mut Ui, pane: &mut Pane, highlighted: bool, model_loading: boo
                 if let Some(pull_request) = pane.pull_requests.last() {
                     let label =
                         RichText::new(format!("PR #{}", pull_request.number)).color(palette.accent);
-                    ui.add(egui::Hyperlink::from_label_and_url(
-                        label,
-                        pull_request.url(),
-                    ));
+                    let link = ui
+                        .add(egui::Label::new(label).sense(Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "Open in the GitHub menu\n{}",
+                            pull_request.url()
+                        ));
+                    if link.clicked() {
+                        opened_pull_request = Some(pull_request.clone());
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(exit) = session.exit() {
@@ -1202,6 +1622,12 @@ fn show_pane(ui: &mut Ui, pane: &mut Pane, highlighted: bool, model_loading: boo
                     });
                 });
             });
+            // A coding agent always has the row, so the terminal below keeps
+            // its size as suggestions come and go.
+            if agent {
+                ui.add_space(5.0);
+                used_suggestion = suggestion_row(ui, &palette, &pane.suggest);
+            }
         })
         .response
         .rect;
@@ -1218,7 +1644,77 @@ fn show_pane(ui: &mut Ui, pane: &mut Pane, highlighted: bool, model_loading: boo
     Shown {
         focused: response.has_focus(),
         restart,
+        opened_pull_request,
+        used_suggestion,
     }
+}
+
+/// The keys that send each suggestion: Cmd+W, Cmd+E and Cmd+R. Cmd+Q stays
+/// Quit.
+pub const SUGGESTION_KEYS: [Key; suggest::MAX] = [Key::W, Key::E, Key::R];
+
+/// The suggestions one per line, each with the key that sends it. As many
+/// lines as the model gave suggestions; one line of status before any.
+/// Returns the one clicked.
+fn suggestion_row(ui: &mut Ui, palette: &Palette, suggestions: &suggest::Suggestions) -> Option<usize> {
+    let mut used = None;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        if suggestions.list.is_empty() {
+            let text = if suggestions.pending.is_some() {
+                "Suggesting what to send next"
+            } else {
+                "Suggestions appear when the session settles"
+            };
+            ui.horizontal(|ui| {
+                ui.set_height(SUGGESTION_ROW);
+                ui.label(RichText::new(text).size(11.0).color(palette.text_secondary));
+            });
+            return;
+        }
+        let width = ui.available_width();
+        for (index, text) in suggestions.list.iter().enumerate() {
+            let shortcut = egui::KeyboardShortcut::new(Modifiers::COMMAND, SUGGESTION_KEYS[index]);
+            let keys = ui.ctx().format_shortcut(&shortcut);
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &format!("{keys}  "),
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::monospace(10.5),
+                    color: palette.accent,
+                    ..Default::default()
+                },
+            );
+            job.append(
+                text,
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(11.5),
+                    color: palette.text,
+                    ..Default::default()
+                },
+            );
+            job.wrap.max_width = width - 16.0;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(width, SUGGESTION_ROW), Sense::click());
+            let response = response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(format!("Send \"{text}\" ({keys})"));
+            let visuals = ui.style().interact(&response);
+            ui.painter().rect_filled(rect, 4, visuals.weak_bg_fill);
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            let at = pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
+            ui.painter().galley(at, galley, palette.text);
+            if response.clicked() {
+                used = Some(index);
+            }
+        }
+    });
+    used
 }
 
 /// A blinking orange dot: a task ended here and has not been looked at.

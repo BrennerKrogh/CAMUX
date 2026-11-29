@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::slack::Pin as SlackPin;
+
 use super::layout::{Node, PaneId};
 use super::process::Resume;
 
@@ -19,8 +21,37 @@ const VERSION: u32 = 1;
 pub struct SavedState {
     version: u32,
     pub active: PaneId,
-    pub layout: Node,
+    /// The main window's layout. `None` when everything is in other windows.
+    #[serde(default)]
+    pub layout: Option<Node>,
     pub panes: Vec<SavedPane>,
+    /// The menus placed among the terminals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub menus: Vec<SavedMenu>,
+    /// Windows besides the main one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SavedWindow>,
+}
+
+/// A window besides the main one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindow {
+    pub key: u32,
+    pub layout: Node,
+    /// Outer position and inner size in points: x, y, width, height.
+    #[serde(default)]
+    pub frame: Option<[f32; 4]>,
+}
+
+/// A menu's place in the layout. A closed menu keeps its place, so that it
+/// comes back where it was.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMenu {
+    pub id: PaneId,
+    /// Which menu, by its key.
+    pub menu: String,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,28 +64,58 @@ pub struct SavedPane {
     /// GitHub links discovered while this pane was open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slack_pins: Vec<SlackPin>,
 }
 
 impl SavedState {
-    pub fn new(active: PaneId, layout: Node, panes: Vec<SavedPane>) -> Self {
+    pub fn new(active: PaneId, layout: impl Into<Option<Node>>, panes: Vec<SavedPane>) -> Self {
         Self {
             version: VERSION,
             active,
-            layout,
+            layout: layout.into(),
             panes,
+            menus: Vec::new(),
+            windows: Vec::new(),
         }
+    }
+
+    pub fn with_windows(mut self, windows: Vec<SavedWindow>) -> Self {
+        self.windows = windows;
+        self
+    }
+
+    pub fn with_menus(mut self, menus: Vec<SavedMenu>) -> Self {
+        self.menus = menus;
+        self
     }
 
     /// Whether the parts agree with each other and are safe to act on.
     fn is_consistent(&self) -> bool {
-        let in_layout = self.layout.panes();
+        let layouts: Vec<&Node> = self
+            .layout
+            .iter()
+            .chain(self.windows.iter().map(|window| &window.layout))
+            .collect();
+        let in_layout: Vec<PaneId> = layouts.iter().flat_map(|layout| layout.panes()).collect();
+        let window_keys: HashSet<u32> = self.windows.iter().map(|window| window.key).collect();
         let unique: HashSet<PaneId> = in_layout.iter().copied().collect();
-        let described: HashSet<PaneId> = self.panes.iter().map(|pane| pane.id).collect();
+        let described: HashSet<PaneId> = self
+            .panes
+            .iter()
+            .map(|pane| pane.id)
+            .chain(self.menus.iter().map(|menu| menu.id))
+            .collect();
+        let kinds: HashSet<&str> = self.menus.iter().map(|menu| menu.menu.as_str()).collect();
         self.version == VERSION
             && unique.len() == in_layout.len()
             && unique == described
-            && described.len() == self.panes.len()
-            && self.layout.has_valid_ratios()
+            && described.len() == self.panes.len() + self.menus.len()
+            && kinds.len() == self.menus.len()
+            && !self.panes.is_empty()
+            && layouts.iter().all(|layout| layout.has_valid_ratios())
+            && window_keys.len() == self.windows.len()
+            && window_keys.iter().all(|key| !unique.contains(key))
             && self
                 .panes
                 .iter()
@@ -73,6 +134,10 @@ pub fn load(path: &Path) -> Option<SavedState> {
 /// intact. The file is readable only by the user: it names directories and
 /// conversation ids.
 pub fn save(path: &Path, state: &SavedState) -> io::Result<()> {
+    write(path, state)
+}
+
+fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
     }
@@ -83,9 +148,62 @@ pub fn save(path: &Path, state: &SavedState) -> io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(&temporary)?;
-    file.write_all(&serde_json::to_vec_pretty(state).map_err(io::Error::other)?)?;
+    file.write_all(&serde_json::to_vec_pretty(value).map_err(io::Error::other)?)?;
     file.sync_all()?;
     fs::rename(&temporary, path)
+}
+
+/// Keys above this would not leave room for a workspace's pane ids.
+pub const MAX_KEY: u32 = 40_000;
+
+/// The list of workspaces. Each workspace's terminals are saved in a file of
+/// their own; this says which workspaces exist and what they are called.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedList {
+    version: u32,
+    /// Key of the workspace that was on screen.
+    pub current: u32,
+    /// Key the next new workspace gets. Keys are never used twice.
+    pub next_key: u32,
+    /// In tab order.
+    pub workspaces: Vec<SavedWorkspace>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWorkspace {
+    pub key: u32,
+    /// Empty until the user names the workspace.
+    pub name: String,
+}
+
+impl SavedList {
+    pub fn new(current: u32, next_key: u32, workspaces: Vec<SavedWorkspace>) -> Self {
+        Self {
+            version: VERSION,
+            current,
+            next_key,
+            workspaces,
+        }
+    }
+
+    fn is_consistent(&self) -> bool {
+        let keys: HashSet<u32> = self.workspaces.iter().map(|saved| saved.key).collect();
+        self.version == VERSION
+            && !self.workspaces.is_empty()
+            && keys.len() == self.workspaces.len()
+            && self.next_key <= MAX_KEY
+            && keys.iter().all(|key| *key < self.next_key)
+    }
+}
+
+/// Reads the list of workspaces; `None` if it is missing or unusable.
+pub fn load_list(path: &Path) -> Option<SavedList> {
+    let list: SavedList = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    list.is_consistent().then_some(list)
+}
+
+pub fn save_list(path: &Path, list: &SavedList) -> io::Result<()> {
+    write(path, list)
 }
 
 #[cfg(test)]
@@ -119,12 +237,14 @@ mod tests {
                         session: ID.to_owned(),
                     }),
                     pull_requests: vec!["https://github.com/acme/widgets/pull/3".to_owned()],
+                    slack_pins: vec![SlackPin::thread("T123", "C123", "1795712400.000001")],
                 },
                 SavedPane {
                     id: 2,
                     directory: None,
                     resume: None,
                     pull_requests: Vec::new(),
+                    slack_pins: Vec::new(),
                 },
             ],
         )
@@ -182,6 +302,7 @@ mod tests {
             directory: None,
             resume: None,
             pull_requests: Vec::new(),
+            slack_pins: Vec::new(),
         });
         assert!(!extra.is_consistent());
 

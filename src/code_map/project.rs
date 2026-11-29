@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::ops::Range;
@@ -6,17 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::format::short_date;
+use crate::inkling::{FileSummary, ServiceKind, ServiceUse};
 
+use super::external;
 use super::imports::{self, Dependency};
 
 const MAX_FILES: usize = 24_000;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const PAGE_SIZE: usize = 16;
 const PREVIEW_BUDGET: usize = 64;
+const SERVICE_BUDGET: usize = 12;
 
 pub(super) struct Project {
     pub root: PathBuf,
     files: Vec<SourceFile>,
+    summaries: HashMap<usize, FileSummary>,
     pub limited: bool,
 }
 
@@ -25,6 +29,7 @@ struct SourceFile {
     summary: String,
     card: FileCard,
     imports: Vec<Dependency>,
+    services: Vec<ServiceUse>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +61,14 @@ pub(super) struct FileCard {
 pub(super) enum Kind {
     File(usize),
     Folder,
+    External(usize),
+}
+
+pub(super) struct Service {
+    pub key: String,
+    pub name: String,
+    pub kind: ServiceKind,
+    pub files: usize,
 }
 
 pub(super) struct View {
@@ -65,25 +78,37 @@ pub(super) struct View {
     pub page: usize,
     pub pages: usize,
     pub edges: Vec<Edge>,
+    /// Cross-folder bundles follow the edges between individual cards.
+    pub bundle_start: usize,
+    pub external_node_start: usize,
+    pub external_edge_start: usize,
+    pub services: Vec<Service>,
+    pub pinned_service: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct ChangedFiles {
+    files: HashSet<usize>,
+    directories: HashSet<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Edge {
     pub from: usize,
     pub to: usize,
-    pub imports: Vec<FileImport>,
+    pub references: Vec<Reference>,
 }
 
 impl Edge {
     pub fn count(&self) -> usize {
-        self.imports.len()
+        self.references.len()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct FileImport {
+pub(super) struct Reference {
     pub source: usize,
-    pub target: usize,
+    pub target: Option<usize>,
     pub line: usize,
 }
 
@@ -169,6 +194,7 @@ impl Project {
                 };
                 let mut summary = String::new();
                 let mut imports = Vec::new();
+                let mut services = Vec::new();
                 if let Ok((prefix, lines, complete)) = scan_content(&root, &path) {
                     card.lines = Some(lines);
                     let source = std::str::from_utf8(&prefix);
@@ -179,6 +205,7 @@ impl Project {
                         }
                     };
                     summary = header_summary(preview).unwrap_or_default();
+                    services = external::detect(preview, Vec::new());
                     let excerpt = preview
                         .lines()
                         .map(str::trim)
@@ -198,18 +225,24 @@ impl Project {
                     summary,
                     card,
                     imports,
+                    services,
                 }
             })
             .collect();
         Ok(Self {
             root,
             files,
+            summaries: HashMap::new(),
             limited,
         })
     }
 
     pub fn overview(&self) -> View {
-        self.view(Scope {
+        self.view(self.root_scope())
+    }
+
+    fn root_scope(&self) -> Scope {
+        Scope {
             name: self
                 .root
                 .file_name()
@@ -218,7 +251,7 @@ impl Project {
                 .into_owned(),
             directory: PathBuf::new(),
             members: (0..self.files.len()).collect(),
-        })
+        }
     }
 
     pub fn view(&self, scope: Scope) -> View {
@@ -256,16 +289,109 @@ impl Project {
             }
         }
 
-        // Enclosures are only visual context. Edges connect visible entries,
-        // while a larger folder can be opened to see the rest of its entries.
-        let edges = self.connections(&owners(&nodes));
-        View {
+        // Individual edges connect visible cards. Bundles count every import
+        // between the visible folders, including the files outside the previews.
+        let mut edges = self.connections(&owners(&nodes));
+        let bundle_start = edges.len();
+        let folders = nodes[..group_count]
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.kind == Kind::Folder)
+            .flat_map(|(id, node)| node.scope.members.iter().map(move |&file| (file, id)))
+            .collect();
+        edges.extend(self.connections(&folders));
+        let mut view = View {
+            external_node_start: nodes.len(),
+            external_edge_start: edges.len(),
             scope,
             nodes,
             group_count,
             page,
             pages,
             edges,
+            bundle_start,
+            services: Vec::new(),
+            pinned_service: None,
+        };
+        self.attach_services(&mut view);
+        view
+    }
+
+    pub fn attach_services(&self, view: &mut View) {
+        view.nodes.truncate(view.external_node_start);
+        view.edges.truncate(view.external_edge_start);
+        let mut covered: HashMap<_, _> = view.nodes[..view.group_count]
+            .iter()
+            .enumerate()
+            .flat_map(|(id, node)| node.scope.members.iter().map(move |&file| (file, id)))
+            .collect();
+        covered.extend(owners(&view.nodes));
+
+        let mut by_service = BTreeMap::new();
+        for (file, from) in covered {
+            for usage in &self.files[file].services {
+                let key = external::key(&usage.name);
+                let (service, links) = by_service.entry(key.clone()).or_insert_with(|| {
+                    (
+                        Service {
+                            key,
+                            name: usage.name.clone(),
+                            kind: usage.kind,
+                            files: 0,
+                        },
+                        BTreeMap::<usize, Vec<Reference>>::new(),
+                    )
+                });
+                service.kind = service.kind.max(usage.kind);
+                if usage.name < service.name {
+                    service.name.clone_from(&usage.name);
+                }
+                links.entry(from).or_default().push(Reference {
+                    source: file,
+                    target: None,
+                    line: usage.line,
+                });
+            }
+        }
+        let mut services: Vec<_> = by_service.into_values().collect();
+        for (service, links) in &mut services {
+            for refs in links.values_mut() {
+                refs.sort_unstable();
+                refs.dedup();
+                service.files += refs.chunk_by(|a, b| a.source == b.source).count();
+            }
+        }
+        services.sort_by(|a, b| b.0.files.cmp(&a.0.files).then(a.0.key.cmp(&b.0.key)));
+        let pinned = view
+            .pinned_service
+            .as_ref()
+            .and_then(|key| services.iter().position(|(service, _)| &service.key == key));
+        let ordinary = SERVICE_BUDGET - usize::from(pinned.is_some_and(|id| id >= SERVICE_BUDGET));
+        view.services.clear();
+        for (id, (service, links)) in services.into_iter().enumerate() {
+            if id < ordinary || Some(id) == pinned {
+                let to = view.nodes.len();
+                view.nodes.push(Node {
+                    scope: Scope {
+                        name: service.name.clone(),
+                        directory: PathBuf::new(),
+                        members: Vec::new(),
+                    },
+                    kind: Kind::External(id),
+                    parent: None,
+                    children: 0..0,
+                    summary: external::label(service.kind).into(),
+                    fallback: quantity(service.files, "connected file", "connected files"),
+                    file: None,
+                });
+                view.edges
+                    .extend(links.into_iter().map(|(from, references)| Edge {
+                        from,
+                        to,
+                        references,
+                    }));
+            }
+            view.services.push(service);
         }
     }
 
@@ -317,9 +443,9 @@ impl Project {
                 if let Some(&to) = owners.get(&target)
                     && from != to
                 {
-                    connections.entry((from, to)).or_default().push(FileImport {
+                    connections.entry((from, to)).or_default().push(Reference {
                         source,
-                        target,
+                        target: Some(target),
                         line,
                     });
                 }
@@ -327,9 +453,13 @@ impl Project {
         }
         connections
             .into_iter()
-            .map(|((from, to), mut imports)| {
-                imports.sort_unstable();
-                Edge { from, to, imports }
+            .map(|((from, to), mut references)| {
+                references.sort_unstable();
+                Edge {
+                    from,
+                    to,
+                    references,
+                }
             })
             .collect()
     }
@@ -353,6 +483,7 @@ impl Project {
                 quantity(scope.members.len(), "source file", "source files"),
                 None,
             ),
+            Kind::External(_) => unreachable!("external nodes are attached after local nodes"),
         };
         Node {
             scope,
@@ -413,18 +544,184 @@ impl Project {
         &self.files[id].path
     }
 
+    pub fn file_paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|file| file.path.as_path())
+    }
+
+    pub fn services_of(&self, file: usize) -> &[ServiceUse] {
+        &self.files[file].services
+    }
+
+    pub fn explanation(&self, file: usize) -> &str {
+        self.summaries
+            .get(&file)
+            .map_or(self.files[file].summary.as_str(), |summary| &summary.detail)
+    }
+
+    pub fn match_changed_paths(&self, paths: &[PathBuf]) -> ChangedFiles {
+        let mut changed = ChangedFiles::default();
+        for path in paths {
+            if let Some(relative) = path
+                .strip_prefix(&self.root)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    path.canonicalize()
+                        .ok()?
+                        .strip_prefix(&self.root)
+                        .ok()
+                        .map(Path::to_path_buf)
+                })
+            {
+                if let Ok(file) = self.files.binary_search_by(|file| file.path.cmp(&relative)) {
+                    changed.files.insert(file);
+                }
+                // A deleted or unsupported file can still affect its folder.
+                changed
+                    .directories
+                    .extend(relative.ancestors().skip(1).map(Path::to_path_buf));
+            }
+        }
+        changed
+    }
+
+    pub fn file_summary(&self, node: &Node) -> Option<&FileSummary> {
+        match node.kind {
+            Kind::File(id) => self.summaries.get(&id),
+            _ => None,
+        }
+    }
+
+    pub fn data_objects(&self, node: &Node) -> &[crate::inkling::DataObject] {
+        self.file_summary(node)
+            .and_then(|summary| summary.data_objects.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub fn apply_summary(
+        &mut self,
+        id: usize,
+        summary: Option<FileSummary>,
+        detected: Option<Vec<ServiceUse>>,
+    ) -> bool {
+        let services = detected.or_else(|| summary.as_ref()?.services.clone());
+        if let Some(summary) = summary {
+            self.summaries.insert(id, summary);
+        } else {
+            self.summaries.remove(&id);
+        }
+        if let Some(services) = services
+            && services != self.files[id].services
+        {
+            self.files[id].services = services;
+            return true;
+        }
+        false
+    }
+
+    pub fn reference_label(&self, reference: Reference, service: &str) -> String {
+        let source = self.file_path(reference.source).display();
+        match reference.target {
+            Some(target) => format!(
+                "{source}:{} → {}",
+                reference.line,
+                self.file_path(target).display()
+            ),
+            None => format!("{source}:{} → {service}", reference.line),
+        }
+    }
+
+    /// Reads the imports of `files` again, as after an edit. Returns true if
+    /// any file now imports something different.
+    pub fn refresh_imports(&mut self, files: &[usize]) -> bool {
+        let index = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(id, file)| (file.path.clone(), id))
+            .collect();
+        let mut changed = false;
+        for &id in files {
+            let Some(path) = self.files.get(id).map(|file| file.path.clone()) else {
+                continue;
+            };
+            // An unreadable file keeps the imports it had.
+            let Ok(source) = read_source(&self.root, &path) else {
+                continue;
+            };
+            let mut imports = imports::dependencies(&path, &source, &index);
+            imports.retain(|import| import.target != id);
+            if self.files[id].imports != imports {
+                self.files[id].imports = imports;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// What a file does, in a few words: the model's description if there is
+    /// one, otherwise the comment at the top of the file.
+    pub fn brief(&self, file: usize) -> Option<&str> {
+        self.summaries
+            .get(&file)
+            .map(|summary| summary.brief.as_str())
+            .or_else(|| self.files.get(file).map(|file| file.summary.as_str()))
+            .filter(|brief| !brief.is_empty())
+    }
+
     pub fn source(&self, id: usize) -> io::Result<String> {
         read_source(&self.root, &self.files[id].path)
     }
 }
 
 impl View {
+    pub fn changed(&self, node: usize, changes: &ChangedFiles) -> bool {
+        let node = &self.nodes[node];
+        match node.kind {
+            Kind::File(file) => changes.files.contains(&file),
+            Kind::Folder => changes.directories.contains(&node.scope.directory),
+            Kind::External(_) => false,
+        }
+    }
+    pub fn service(&self, node: usize) -> Option<&Service> {
+        match self.nodes[node].kind {
+            Kind::External(id) => self.services.get(id),
+            _ => None,
+        }
+    }
+
+    pub fn service_node(&self, key: &str) -> Option<usize> {
+        (self.external_node_start..self.nodes.len())
+            .find(|&node| self.service(node).is_some_and(|service| service.key == key))
+    }
+
+    pub fn is_bundle(&self, edge: usize) -> bool {
+        (self.bundle_start..self.external_edge_start).contains(&edge)
+    }
+
+    pub fn edge_count(&self, edge: usize) -> String {
+        let count = self.edges[edge].count();
+        if edge >= self.external_edge_start {
+            quantity(count, "service reference", "service references")
+        } else {
+            quantity(count, "import", "imports")
+        }
+    }
     pub fn node_label(&self, id: usize) -> String {
         let node = &self.nodes[id];
         match node.parent {
             Some(parent) => format!("{}/{}", self.nodes[parent].scope.name, node.scope.name),
             None => node.scope.name.clone(),
         }
+    }
+
+    pub fn edge_caption(&self, id: usize) -> String {
+        let edge = &self.edges[id];
+        format!(
+            "{} → {}",
+            self.node_label(edge.from),
+            self.node_label(edge.to)
+        )
     }
 }
 
@@ -513,7 +810,7 @@ fn collect_files(root: &Path, folder: &Path, paths: &mut Vec<PathBuf>) -> io::Re
     Ok(())
 }
 
-fn open_source(root: &Path, path: &Path) -> io::Result<File> {
+pub(super) fn open_source(root: &Path, path: &Path) -> io::Result<File> {
     let path = root.join(path);
     if !fs::symlink_metadata(&path)?.is_file() || !path.canonicalize()?.starts_with(root) {
         return Err(io::Error::other(
@@ -549,7 +846,7 @@ fn scan_content(root: &Path, path: &Path) -> io::Result<(Vec<u8>, usize, bool)> 
     Ok((prefix, lines, complete))
 }
 
-fn read_source(root: &Path, path: &Path) -> io::Result<String> {
+pub(super) fn read_source(root: &Path, path: &Path) -> io::Result<String> {
     let mut contents = String::new();
     open_source(root, path)?
         .take(MAX_FILE_BYTES + 1)
@@ -583,17 +880,75 @@ fn header_summary(source: &str) -> Option<String> {
 }
 
 fn short_summary(text: &str) -> String {
-    let clipped: String = text.chars().take(115).collect();
-    if clipped.len() < text.len() {
-        format!("{}…", clipped.trim_end())
+    let Some((end, next)) = text.char_indices().nth(180) else {
+        return text.to_owned();
+    };
+    let prefix = &text[..end];
+    let preview = if next.is_whitespace() {
+        prefix
     } else {
-        clipped
-    }
+        prefix
+            .rsplit_once(char::is_whitespace)
+            .map_or(prefix, |(words, _)| words)
+    };
+    preview.trim_end().to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camux_github_is_an_external_node_with_its_cli_reference() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let project = Project::scan(root, false).unwrap();
+        let view = project.overview();
+        let github = view
+            .service_node("github")
+            .expect("GitHub CLI should produce a GitHub node");
+        assert_eq!(
+            view.service(github).unwrap().kind,
+            ServiceKind::SourceControl
+        );
+        assert!(view.edges[view.external_edge_start..].iter().any(|edge| {
+            edge.to == github
+                && edge.references.iter().any(|entry| {
+                    entry.target.is_none()
+                        && entry.line > 0
+                        && project.file_path(entry.source) == Path::new("src/github/cli.rs")
+                })
+        }));
+    }
+
+    #[test]
+    fn a_deleted_changed_path_still_highlights_its_section() {
+        let root = std::env::temp_dir().join(format!("camux-map-changes-{}", std::process::id()));
+        fs::create_dir_all(root.join("services/session")).unwrap();
+        fs::write(root.join("services/session/active.ts"), "export {};").unwrap();
+        fs::write(root.join("services/session/unchanged.ts"), "export {};").unwrap();
+        let project = Project::scan(&root, false).unwrap();
+        let overview = project.overview();
+        let scope = project.view(overview.nodes[0].scope.clone());
+        let changed = project.match_changed_paths(&[
+            project.root.join("services/session/deleted.ts"),
+            project.root.join("services/session/active.ts"),
+        ]);
+        let index = |name| {
+            scope
+                .nodes
+                .iter()
+                .position(|node| node.scope.name == name)
+                .unwrap()
+        };
+        assert!(scope.changed(index("session"), &changed));
+        assert!(scope.changed(index("active.ts"), &changed));
+        assert!(!scope.changed(index("unchanged.ts"), &changed));
+        let deleted =
+            project.match_changed_paths(&[project.root.join("services/session/deleted.ts")]);
+        assert!(scope.changed(index("session"), &deleted));
+        assert!(!scope.changed(index("active.ts"), &deleted));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn file_cards_count_lines_past_the_source_preview_limit() {
@@ -631,6 +986,14 @@ mod tests {
             .map(|node| &node.scope.directory)
             .collect();
         assert_eq!(overview_entries, entered_entries);
+        // Give both folders room to preview the importing files, regardless
+        // of how many other source folders share the normal preview budget.
+        let mut scope = src.scope.clone();
+        scope.members.retain(|&id| {
+            let path = project.file_path(id);
+            path.starts_with("src/code_map") || path.starts_with("src/workspace")
+        });
+        let view = project.view(scope);
         let node = |path| {
             view.nodes
                 .iter()
@@ -646,12 +1009,21 @@ mod tests {
             .iter()
             .find(|edge| edge.from == code_map && edge.to == workspace)
             .unwrap();
+        let bundled = view.edges[view.bundle_start..]
+            .iter()
+            .find(|edge| edge.from == node("src/code_map") && edge.to == node("src/workspace"))
+            .unwrap();
+        assert!(
+            edge.references
+                .iter()
+                .all(|entry| bundled.references.contains(entry))
+        );
         let import = edge
-            .imports
+            .references
             .iter()
             .find(|entry| {
                 project.file_path(entry.source) == Path::new("src/code_map/mod.rs")
-                    && project.file_path(entry.target) == Path::new("src/workspace/mod.rs")
+                    && project.file_path(entry.target.unwrap()) == Path::new("src/workspace/mod.rs")
             })
             .unwrap();
         let source = project.source(import.source).unwrap();
@@ -669,6 +1041,7 @@ mod tests {
                 path: PathBuf::from(format!("src/module{id:02}/index.ts")),
                 summary: String::new(),
                 card: FileCard::default(),
+                services: Vec::new(),
                 imports: (id == 0)
                     .then_some(Dependency { target: 1, line: 2 })
                     .into_iter()
@@ -678,6 +1051,7 @@ mod tests {
         let project = Project {
             root: "/test/project".into(),
             files,
+            summaries: HashMap::new(),
             limited: false,
         };
         let overview = project.overview();

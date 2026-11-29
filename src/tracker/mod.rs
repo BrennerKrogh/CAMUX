@@ -12,12 +12,13 @@
 //! requests ("check the review on PR #n") can later be matched to the events
 //! that prompt them and answered automatically.
 
-mod clock;
+pub(crate) mod clock;
 pub mod panel;
+mod report;
 mod sources;
 mod store;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -26,8 +27,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::inkling::{Assignment, Inkling};
 use sources::{Context, Scanner};
-use store::{Record, Work};
+use store::{Record, Tasks, Work};
 
 /// How often input activity is sampled.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
@@ -37,6 +39,8 @@ const IDLE_LIMIT: f64 = 60.0;
 const SCAN_INTERVAL: Duration = Duration::from_secs(15);
 /// How far back messages are compared to find recurring ones.
 const HISTORY_DAYS: i64 = 14;
+/// How often the worker looks for the model's answer while one is awaited.
+const ANSWER_POLL: Duration = Duration::from_millis(500);
 /// Messages longer than this are not compared for recurrence.
 const PATTERN_WORDS: usize = 24;
 
@@ -59,6 +63,8 @@ pub struct Recurring {
 
 enum Job {
     Recap(Recap),
+    /// Rename a task, or fold it into the task that already has the name.
+    Rename(u32, String),
     /// Write what is held in memory, then reply.
     Flush(Sender<()>),
 }
@@ -72,6 +78,8 @@ struct State {
     /// Activity in the current minute, not yet written.
     pending: Vec<Record>,
     recurring: Vec<Recurring>,
+    /// The tasks sessions are sorted into.
+    tasks: Tasks,
 }
 
 struct Shared {
@@ -80,6 +88,8 @@ struct Shared {
     version: AtomicU64,
     /// Foreground process of the active pane, or 0.
     active_pid: AtomicU32,
+    /// The active pane, or 0.
+    active_pane: AtomicU32,
     /// Whether the camux window is in front.
     camux_front: AtomicBool,
 }
@@ -94,17 +104,19 @@ pub struct Tracker {
 
 impl Tracker {
     /// Starts tracking. `None` without a home directory to keep records in.
-    pub fn start(ctx: &egui::Context) -> Option<Self> {
+    /// With `inkling`, each session's activity is sorted into tasks.
+    pub fn start(ctx: &egui::Context, inkling: Option<Inkling>) -> Option<Self> {
         let directory = std::env::home_dir()?.join(".camux").join("tracker");
-        Some(Self::start_in(ctx, directory))
+        Some(Self::start_in(ctx, directory, inkling))
     }
 
     /// Starts tracking with records kept in `directory`.
-    fn start_in(ctx: &egui::Context, directory: PathBuf) -> Self {
+    fn start_in(ctx: &egui::Context, directory: PathBuf, inkling: Option<Inkling>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             version: AtomicU64::new(0),
             active_pid: AtomicU32::new(0),
+            active_pane: AtomicU32::new(0),
             camux_front: AtomicBool::new(true),
         });
         let (jobs, queue) = mpsc::channel();
@@ -120,7 +132,15 @@ impl Tracker {
             minute: 0,
             bucket: Vec::new(),
             next_scan: Instant::now(),
+            inkling,
+            tasks: Tasks::default(),
+            unsorted: VecDeque::new(),
+            awaited: None,
+            pane_task: HashMap::new(),
         };
+        if let Some(inkling) = &worker.inkling {
+            report::backfill(ctx, inkling.clone(), directory.clone());
+        }
         std::thread::spawn(move || worker.run(queue));
         Self {
             shared,
@@ -130,10 +150,13 @@ impl Tracker {
     }
 
     /// Tells the tracker what the user is looking at. Cheap; call every frame.
-    pub fn observe(&self, active_pid: Option<u32>, camux_front: bool) {
+    pub fn observe(&self, active_pid: Option<u32>, active_pane: Option<u32>, camux_front: bool) {
         self.shared
             .active_pid
             .store(active_pid.unwrap_or(0), Ordering::Relaxed);
+        self.shared
+            .active_pane
+            .store(active_pane.unwrap_or(0), Ordering::Relaxed);
         self.shared.camux_front.store(camux_front, Ordering::Relaxed);
     }
 
@@ -172,6 +195,31 @@ impl Tracker {
     fn recurring(&self) -> Vec<Recurring> {
         self.shared.state.lock().unwrap().recurring.clone()
     }
+
+    fn tasks(&self) -> Tasks {
+        self.shared.state.lock().unwrap().tasks.clone()
+    }
+
+    /// Renames a task. Giving it the name of another task folds the two
+    /// together.
+    fn rename_task(&self, id: u32, name: String) {
+        let _ = self.jobs.send(Job::Rename(id, name));
+    }
+}
+
+/// A description waiting to be sorted into a task.
+struct Unsorted {
+    pane: u32,
+    summary: String,
+}
+
+/// A question put to the model and not yet answered.
+struct Awaited {
+    pane: u32,
+    summary: String,
+    /// Ids of the tasks offered, in the order they were numbered.
+    offered: Vec<u32>,
+    answer: Receiver<Result<Assignment, String>>,
 }
 
 struct Worker {
@@ -187,18 +235,33 @@ struct Worker {
     last_sample: Instant,
     /// Start of the minute `bucket` collects.
     minute: i64,
-    /// Active seconds this minute, by app and work.
-    bucket: Vec<(String, Option<Work>, u32)>,
+    /// Active seconds this minute, by app, work and pane.
+    bucket: Vec<(String, Option<Work>, Option<u32>, u32)>,
     next_scan: Instant,
+    /// The model that sorts activity into tasks, when there is one.
+    inkling: Option<Inkling>,
+    tasks: Tasks,
+    /// Descriptions not yet sorted, oldest first.
+    unsorted: VecDeque<Unsorted>,
+    awaited: Option<Awaited>,
+    /// The task each pane was last sorted into.
+    pane_task: HashMap<u32, u32>,
 }
 
 impl Worker {
     fn run(mut self, queue: Receiver<Job>) {
         self.load();
         loop {
-            let wait = SAMPLE_INTERVAL.saturating_sub(self.last_sample.elapsed());
+            let mut wait = SAMPLE_INTERVAL.saturating_sub(self.last_sample.elapsed());
+            if self.awaited.is_some() {
+                wait = wait.min(ANSWER_POLL);
+            }
             match queue.recv_timeout(wait) {
                 Ok(Job::Recap(recap)) => self.record_recap(recap),
+                Ok(Job::Rename(id, name)) => {
+                    self.tasks.rename(id, &name);
+                    self.tasks_changed();
+                }
                 Ok(Job::Flush(done)) => {
                     self.flush();
                     let _ = done.send(());
@@ -209,6 +272,7 @@ impl Worker {
                     return;
                 }
             }
+            self.sort_into_tasks();
             if self.last_sample.elapsed() >= SAMPLE_INTERVAL {
                 self.sample();
             }
@@ -227,8 +291,15 @@ impl Worker {
             self.remember(&earlier);
         }
         self.remember(&records);
+        self.tasks = Tasks::load(&self.directory);
+        for record in &records {
+            if let Record::Task { pane, task, .. } = record {
+                self.pane_task.insert(*pane, *task);
+            }
+        }
         let mut state = self.shared.state.lock().unwrap();
         state.day = today;
+        state.tasks = self.tasks.clone();
         state.records = records;
         state.recurring = recurring(&self.history);
         drop(state);
@@ -248,6 +319,78 @@ impl Worker {
     fn changed(&self) {
         self.shared.version.fetch_add(1, Ordering::AcqRel);
         self.ctx.request_repaint();
+    }
+
+    /// Saves the task list and shows it to the panel.
+    fn tasks_changed(&mut self) {
+        let _ = self.tasks.save(&self.directory);
+        self.shared.state.lock().unwrap().tasks = self.tasks.clone();
+        self.changed();
+    }
+
+    /// Collects the model's answer if one has arrived, and puts the next
+    /// waiting description to it. One question at a time, so each sees the
+    /// tasks the last one may have added.
+    fn sort_into_tasks(&mut self) {
+        if let Some(awaited) = &self.awaited {
+            match awaited.answer.try_recv() {
+                Ok(answer) => {
+                    let awaited = self.awaited.take().expect("checked above");
+                    // A failed answer leaves the session on its previous task.
+                    if let Ok(answer) = answer {
+                        self.assign(awaited, answer);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.awaited = None,
+            }
+        }
+        let Some(inkling) = &self.inkling else {
+            self.unsorted.clear();
+            return;
+        };
+        let Some(next) = self.unsorted.pop_front() else {
+            return;
+        };
+        let offered = self.tasks.offered(clock::now());
+        let names: Vec<String> = offered.iter().map(|task| task.name.clone()).collect();
+        let ids: Vec<u32> = offered.iter().map(|task| task.id).collect();
+        let previous = self
+            .pane_task
+            .get(&next.pane)
+            .and_then(|task| self.tasks.resolve(*task))
+            .and_then(|task| ids.iter().position(|id| *id == task.id));
+        self.awaited = Some(Awaited {
+            answer: inkling.assign_task(&names, previous, &next.summary),
+            pane: next.pane,
+            summary: next.summary,
+            offered: ids,
+        });
+    }
+
+    /// Records which task the model put a description in.
+    fn assign(&mut self, awaited: Awaited, answer: Assignment) {
+        let now = clock::now();
+        let task = match answer.task.checked_sub(1).and_then(|index| awaited.offered.get(index)) {
+            Some(task) => *task,
+            None => {
+                // An unusable name falls back to the description itself.
+                let name = if answer.new_name.trim().is_empty() {
+                    awaited.summary.as_str()
+                } else {
+                    answer.new_name.trim()
+                };
+                self.tasks.named_or_new(name, now)
+            }
+        };
+        self.tasks.touch(task, now);
+        self.pane_task.insert(awaited.pane, task);
+        self.tasks_changed();
+        self.add(vec![Record::Task {
+            at: now,
+            pane: awaited.pane,
+            task,
+        }]);
     }
 
     /// Writes `records` and adds them to today's.
@@ -285,21 +428,24 @@ impl Worker {
             return;
         }
 
-        let (app, work) = if self.shared.camux_front.load(Ordering::Relaxed) {
+        let (app, work, pane) = if self.shared.camux_front.load(Ordering::Relaxed) {
             let pid = self.shared.active_pid.load(Ordering::Relaxed);
             let work = (pid != 0).then(|| self.context.for_pid(pid)).flatten();
-            ("camux".to_owned(), work)
+            let pane = self.shared.active_pane.load(Ordering::Relaxed);
+            ("camux".to_owned(), work, (pane != 0).then_some(pane))
         } else {
-            (sources::front_app().unwrap_or_else(|| "Other".to_owned()), None)
+            (
+                sources::front_app().unwrap_or_else(|| "Other".to_owned()),
+                None,
+                None,
+            )
         };
         let seconds = elapsed.as_secs_f64().round() as u32;
-        match self
-            .bucket
-            .iter_mut()
-            .find(|(bucket_app, bucket_work, _)| *bucket_app == app && *bucket_work == work)
-        {
-            Some((_, _, total)) => *total = (*total + seconds).min(60),
-            None => self.bucket.push((app, work, seconds.min(60))),
+        match self.bucket.iter_mut().find(|(bucket_app, bucket_work, bucket_pane, _)| {
+            *bucket_app == app && *bucket_work == work && *bucket_pane == pane
+        }) {
+            Some((_, _, _, total)) => *total = (*total + seconds).min(60),
+            None => self.bucket.push((app, work, pane, seconds.min(60))),
         }
 
         let pending = self.bucket_records();
@@ -310,11 +456,12 @@ impl Worker {
     fn bucket_records(&self) -> Vec<Record> {
         self.bucket
             .iter()
-            .map(|(app, work, seconds)| Record::Active {
+            .map(|(app, work, pane, seconds)| Record::Active {
                 start: self.minute,
                 seconds: *seconds,
                 app: app.clone(),
                 work: work.clone(),
+                pane: *pane,
             })
             .collect()
     }
@@ -328,6 +475,10 @@ impl Worker {
     }
 
     fn record_recap(&mut self, recap: Recap) {
+        self.unsorted.push_back(Unsorted {
+            pane: recap.pane,
+            summary: recap.summary.clone(),
+        });
         let work = recap.pid.and_then(|pid| self.context.for_pid(pid));
         self.add(vec![Record::Recap {
             at: clock::now(),

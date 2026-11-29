@@ -39,6 +39,34 @@ pub fn edited_files(agent: &Agent, root: &Path, logs: &Logs) -> Vec<PathBuf> {
     files
 }
 
+/// Where an agent conversation is recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transcript {
+    Claude(PathBuf),
+    Codex(PathBuf),
+}
+
+/// The file recording `agent`'s conversation, if it can be found.
+pub fn transcript(agent: &Agent, root: &Path, logs: &Logs) -> Option<Transcript> {
+    match agent {
+        Agent::Claude { session } => claude_transcript(logs.claude_projects, session)
+            .map(Transcript::Claude),
+        Agent::Codex { session } => {
+            find_rollout(logs.codex_sessions, *session, root).map(Transcript::Codex)
+        }
+    }
+}
+
+fn claude_transcript(projects: &Path, session: &str) -> Option<PathBuf> {
+    // Transcripts are filed under a folder named after the project.
+    std::fs::read_dir(projects)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|project| project.path().join(format!("{session}.jsonl")))
+        .find(|path| path.is_file())
+}
+
 /// The folder under `root` holding the file the session last worked on:
 /// the first of `edited` inside `root`, or else the last file named in
 /// `screen` that exists under `root`.

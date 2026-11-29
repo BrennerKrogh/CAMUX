@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
+use eframe::egui::emath::GuiRounding as _;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2, vec2};
 
 use crate::theme::Palette;
 
-use super::Selection;
+mod connections;
+mod occlusion;
+
 use super::layout::{self, Point};
-use super::project::{FileCard, Kind, Node, View, quantity};
+use super::links::Note;
+use super::project::{ChangedFiles, FileCard, Kind, Node, Project, View};
+use super::{Selection, data_objects, external};
+use occlusion::Occlusion;
 
 pub(super) struct Scene {
     bodies: Vec<Body>,
@@ -16,15 +22,43 @@ pub(super) struct Scene {
     distance: f32,
     floor: f32,
     fit: Rect,
+    animation: Option<CameraAnimation>,
+    folder_press: Option<(usize, Pos2)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Camera {
     yaw: f32,
     pitch: f32,
     zoom: f32,
     offset: Vec2,
     focus: Point,
+}
+
+struct CameraAnimation {
+    from: Camera,
+    to: Camera,
+    start: f64,
+}
+
+impl CameraAnimation {
+    const DURATION: f64 = 0.36;
+
+    fn at(&self, now: f64) -> (Camera, bool) {
+        let t = ((now - self.start) / Self::DURATION).clamp(0.0, 1.0) as f32;
+        let mix = t * t * (3.0 - 2.0 * t);
+        let lerp = |from, to| from + (to - from) * mix;
+        (
+            Camera {
+                yaw: lerp(self.from.yaw, self.to.yaw),
+                pitch: lerp(self.from.pitch, self.to.pitch),
+                zoom: lerp(self.from.zoom, self.to.zoom),
+                offset: self.from.offset + (self.to.offset - self.from.offset) * mix,
+                focus: self.from.focus + (self.to.focus - self.from.focus) * mix,
+            },
+            t >= 1.0,
+        )
+    }
 }
 
 impl Default for Camera {
@@ -109,9 +143,13 @@ impl Projection {
 
     fn project(&self, point: Point) -> (Pos2, f32) {
         let view = self.orientation.to_view(point - self.focus);
-        let perspective = self.distance / (self.distance - view.z).max(self.distance * 0.05);
+        let perspective = self.perspective(view.z);
         let screen = self.center + (self.scale * perspective) * vec2(view.x, -view.y);
         (screen, view.z)
+    }
+
+    fn perspective(&self, depth: f32) -> f32 {
+        self.distance / (self.distance - depth).max(self.distance * 0.05)
     }
 
     fn orbit_pivot(&self, screen: Pos2, bodies: &[Body]) -> Point {
@@ -141,16 +179,24 @@ impl Projection {
     }
 }
 
-const NODE_TITLE_SIZE: f32 = 12.0;
-const NODE_DETAIL_SIZE: f32 = 10.0;
+const NODE_TITLE_SIZE: f32 = 14.0;
+const NODE_DETAIL_SIZE: f32 = 9.0;
+const DETAIL_ZOOM: f32 = 1.5;
 const BOX_HALF: Point = Point::new(1.52, 1.10, 1.04);
-const FILE_CARD_SCALE: f32 = 0.78;
+const FILE_FACE_SCALE: f32 = 0.96;
+const FILE_FACE_ENLARGEMENT: f32 = 1.23;
+const FILE_DEPTH_SCALE: f32 = 0.78;
+const SERVICE_HALF: Point = Point::new(3.50, 1.64, 0.64);
+const ENCLOSURE_PADDING: Point = Point::new(1.15, 1.0, 1.25);
+const PAPER_THIN_LINES: usize = 100;
 const MAX_THICKNESS_LINES: usize = 1_000;
 
 fn file_half_depth(lines: usize) -> f32 {
-    let lines = lines.min(MAX_THICKNESS_LINES) as f32;
-    let scale = (lines / 20.0).ln_1p() / (MAX_THICKNESS_LINES as f32 / 20.0).ln_1p();
-    0.075 + 0.97 * scale
+    let above_paper = lines
+        .min(MAX_THICKNESS_LINES)
+        .saturating_sub(PAPER_THIN_LINES);
+    let scale = above_paper as f32 / (MAX_THICKNESS_LINES - PAPER_THIN_LINES) as f32;
+    0.035 + 1.01 * scale
 }
 
 #[derive(Clone, Copy)]
@@ -170,11 +216,21 @@ impl Body {
     }
 
     fn for_node(front: Point, size: f32, node: &Node) -> Self {
+        if matches!(node.kind, Kind::External(_)) {
+            return Self {
+                center: front,
+                half: SERVICE_HALF * size,
+                enclosure: false,
+            };
+        }
         let Some(file) = &node.file else {
             return Self::solid(front, size);
         };
-        let half = Point::new(1.86, 2.16, file_half_depth(file.lines.unwrap_or(0)))
-            * (size * FILE_CARD_SCALE);
+        let half = Point::new(
+            1.86 * FILE_FACE_SCALE,
+            2.16 * FILE_FACE_SCALE,
+            file_half_depth(file.lines.unwrap_or(0)) * FILE_DEPTH_SCALE,
+        ) * size;
         // Extrude back from the same front plane, regardless of line count.
         let center = front - Point::new(0.0, 0.0, half.z);
         Self {
@@ -237,7 +293,7 @@ impl Body {
         }
         Self {
             center: (low + high) * 0.5,
-            half: (high - low) * 0.5 + Point::new(0.35, 0.28, 0.35),
+            half: (high - low) * 0.5 + ENCLOSURE_PADDING,
             enclosure: true,
         }
     }
@@ -258,7 +314,8 @@ const BOX_EDGES: [(usize, usize); 12] = [
     (3, 7),
 ];
 
-const FILE_FRONT: [usize; 4] = [6, 7, 3, 2];
+const FILE_FRONT: [usize; 4] = [7, 6, 2, 3];
+const VERTICAL_FACES: [[usize; 4]; 4] = [[4, 5, 1, 0], [5, 6, 2, 1], FILE_FRONT, [7, 4, 0, 3]];
 const FACE_PADDING: Vec2 = vec2(6.0, 4.0);
 
 const SIDES: [([usize; 4], f32); 6] = [
@@ -272,6 +329,7 @@ const SIDES: [([usize; 4], f32); 6] = [
 
 struct Face {
     polygon: [Pos2; 4],
+    depths: [f32; 4],
     shade: f32,
 }
 
@@ -280,12 +338,21 @@ impl Face {
         let [a, b, _, d] = self.polygon;
         cross(b - a, d - a) < -0.001
     }
+
+    fn depth_at(&self, pos: Pos2) -> f32 {
+        // Reciprocal distance from the eye is affine across a projected face.
+        let [a, b, _, d] = self.polygon;
+        let [za, zb, _, zd] = self.depths;
+        let (ab, ad, ap) = (b - a, d - a, pos - a);
+        za + ((zb - za) * cross(ap, ad) + (zd - za) * cross(ab, ap)) / cross(ab, ad)
+    }
 }
 
 struct BoxShape {
     id: usize,
     center: Pos2,
     depth: f32,
+    perspective: f32,
     bounds: Rect,
     faces: [Face; 6],
     corners: [Pos2; 8],
@@ -294,17 +361,20 @@ struct BoxShape {
 
 impl BoxShape {
     fn new(id: usize, body: Body, projection: &Projection) -> Self {
-        let corners = body.corners().map(|point| projection.project(point).0);
+        let projected = body.corners().map(|point| projection.project(point));
+        let corners = projected.map(|(pos, _)| pos);
         let bounds = Rect::from_points(&corners);
         let (center, depth) = projection.project(body.center);
         let faces = SIDES.map(|(ids, shade)| Face {
             polygon: ids.map(|id| corners[id]),
+            depths: ids.map(|id| projection.perspective(projected[id].1)),
             shade,
         });
         Self {
             id,
             center,
             depth,
+            perspective: projection.perspective(depth),
             bounds,
             faces,
             corners,
@@ -319,23 +389,25 @@ impl BoxShape {
                 .any(|&(a, b)| segment_distance(pos, self.corners[a], self.corners[b]) <= 5.0)
     }
 
-    fn contains(&self, pos: Pos2) -> bool {
-        self.bounds.contains(pos)
-            && self.faces.iter().filter(|face| face.visible()).any(|face| {
-                let crosses = std::array::from_fn::<_, 4, _>(|i| {
+    fn depth_at(&self, pos: Pos2) -> Option<f32> {
+        self.bounds.contains(pos).then_some(())?;
+        self.faces
+            .iter()
+            .filter(|face| face.visible())
+            .find(|face| {
+                (0..4).all(|i| {
                     let start = face.polygon[i];
                     let edge = face.polygon[(i + 1) % 4] - start;
-                    let point = pos - start;
-                    cross(edge, point)
-                });
-                crosses.iter().all(|&cross| cross >= 0.0)
-                    || crosses.iter().all(|&cross| cross <= 0.0)
+                    cross(edge, pos - start) <= 0.0
+                })
             })
+            .map(|face| face.depth_at(pos))
     }
 
-    fn port(&self, toward: Pos2) -> Pos2 {
+    fn port(&self, toward: Pos2) -> (Pos2, f32) {
         let dir = (toward - self.center).normalized();
         let mut distance = 0.0_f32;
+        let mut depth = self.perspective;
         for face in self.faces.iter().filter(|face| face.visible()) {
             for i in 0..4 {
                 let start = face.polygon[i];
@@ -347,12 +419,100 @@ impl BoxShape {
                 let delta = start - self.center;
                 let t = cross(delta, side) / denominator;
                 let u = cross(delta, dir) / denominator;
-                if (0.0..=1.0).contains(&u) {
-                    distance = distance.max(t);
+                if (0.0..=1.0).contains(&u) && t > distance {
+                    distance = t;
+                    depth = face.depth_at(self.center + dir * t);
                 }
             }
         }
-        self.center + dir * (distance + 3.0)
+        (self.center + dir * (distance + 3.0), depth)
+    }
+}
+
+struct DataTab<'a> {
+    body: Body,
+    selection: Selection,
+    label: &'a str,
+}
+
+impl<'a> DataTab<'a> {
+    fn for_file(
+        file: Body,
+        node: usize,
+        objects: &'a [crate::inkling::DataObject],
+    ) -> impl Iterator<Item = Self> {
+        let visible = objects
+            .iter()
+            .take(data_objects::VISIBLE_TABS)
+            .map(|object| object.name.as_str())
+            .enumerate()
+            .map(|(index, name)| (Some(index), name));
+        let overflow = (objects.len() > data_objects::VISIBLE_TABS).then_some((None, "…"));
+        visible
+            .chain(overflow)
+            .enumerate()
+            .map(move |(slot, (index, label))| {
+                let width = 2.0 * file.half.x;
+                let half = Point::new(
+                    width * if index.is_some() { 0.115 } else { 0.055 },
+                    file.half.y * 0.13,
+                    file.half.z.clamp(0.045, 0.12),
+                );
+                let center = file.center
+                    + Point::new(
+                        -file.half.x + width * (0.025 + 0.255 * slot as f32) + half.x,
+                        -file.half.y - half.y + file.half.y * 0.012,
+                        file.half.z - half.z,
+                    );
+                Self {
+                    body: Body {
+                        center,
+                        half,
+                        enclosure: false,
+                    },
+                    selection: Selection::DataObject(node, index),
+                    label,
+                }
+            })
+    }
+
+    fn draw(
+        &self,
+        painter: &egui::Painter,
+        shape: &BoxShape,
+        palette: Palette,
+        active: bool,
+        (projection, home): (&Projection, &Projection),
+    ) {
+        let border = palette
+            .accent
+            .lerp_to_gamma(palette.text, if active { 0.40 } else { 0.12 });
+        for face in shape.faces.iter().filter(|face| face.visible()) {
+            let fill = palette.surface.lerp_to_gamma(
+                palette.accent,
+                face.shade + if active { 0.23 } else { 0.07 },
+            );
+            painter.add(Shape::convex_polygon(
+                face.polygon.to_vec(),
+                fill,
+                Stroke::new(if active { 1.5 } else { 1.0 }, border),
+            ));
+        }
+        if shape.faces[3].visible() {
+            let front = FILE_FRONT.map(|i| self.body.corners()[i]);
+            let live_size = projected_face_size(front.map(|point| projection.project(point).0));
+            if live_size.y >= 4.0 && live_size.x >= 8.0 {
+                let reference = projected_face_size(front.map(|point| home.project(point).0));
+                let size = reference.max(vec2(35.0, 14.0));
+                let label = face_label(painter, self.label, 10.0, palette.text, size.x - 4.0, 1);
+                FaceText::new(front, size, projection).paint(
+                    painter,
+                    label,
+                    palette.text,
+                    size * 0.5,
+                );
+            }
+        }
     }
 }
 
@@ -362,7 +522,10 @@ fn cross(a: Vec2, b: Vec2) -> f32 {
 
 impl Scene {
     pub fn new(view: &View) -> Self {
-        let bodies = layout_bodies(view);
+        Self::from_bodies(layout_bodies(view))
+    }
+
+    fn from_bodies(bodies: Vec<Body>) -> Self {
         let solids = || bodies.iter().filter(|body| !body.enclosure);
         let radius = solids()
             .map(|body| body.center.length() + body.half.length())
@@ -381,16 +544,106 @@ impl Scene {
             distance,
             floor,
             fit,
+            animation: None,
+            folder_press: None,
         }
     }
 
-    pub fn reset(&mut self) {
-        self.camera = self.home;
-        self.drag_pivot = None;
+    pub fn refresh_services(&mut self, view: &View) {
+        let mut bodies = self.bodies[..view.external_node_start].to_vec();
+        layout_services(view, &mut bodies);
+        let mut updated = Self::from_bodies(bodies);
+        if self.camera != self.home || self.animation.is_some() {
+            updated.camera = self.camera;
+            updated.drag_pivot = self.drag_pivot;
+            updated.animation = self.animation.take();
+            updated.folder_press = self.folder_press;
+            // Preserve the live projection while the user is inspecting the map.
+            updated.fit = self.fit;
+            updated.distance = self.distance;
+        }
+        *self = updated;
+    }
+
+    pub fn focus_folder(
+        &mut self,
+        id: usize,
+        rect: Rect,
+        cover: Rect,
+        now: f64,
+        pointer: Option<Pos2>,
+    ) {
+        let body = self.bodies[id];
+        if !body.enclosure {
+            return;
+        }
+        let mut available = rect.shrink(16.0);
+        if cover.center().y < rect.center().y {
+            available.min.y = cover.bottom() + 10.0;
+        } else {
+            available.max.y = cover.top() - 10.0;
+        }
+        if available.width() < 60.0 || available.height() < 50.0 {
+            available = rect.shrink(14.0);
+        }
+        let mut target = Camera {
+            yaw: self.camera.yaw
+                + (-0.20 - self.camera.yaw + std::f32::consts::PI)
+                    .rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI,
+            pitch: 0.22,
+            focus: body.center,
+            ..Camera::default()
+        };
+        let unit = Projection::new(target, Pos2::ZERO, 1.0, self.distance);
+        let bounds = BoxShape::new(id, body, &unit).bounds;
+        let base = self.projection_for(rect, target).scale;
+        let scale = (available.width() / bounds.width()).min(available.height() / bounds.height());
+        target.zoom = (scale / base * 0.93).clamp(0.5, 4.0);
+        target.offset = available.center() - rect.center()
+            + base * target.zoom * (self.fit.center() - bounds.center());
+        self.folder_press = pointer.map(|pos| (id, pos));
+        self.animation = Some(CameraAnimation {
+            from: self.camera,
+            to: target,
+            start: now,
+        });
     }
 
     fn projection(&self, rect: Rect) -> Projection {
         self.projection_for(rect, self.camera)
+    }
+
+    pub fn visible_cards(&self, rect: Rect, viewport: Rect, cover: Option<Rect>) -> Vec<usize> {
+        let projection = self.projection(rect);
+        let boxes: Vec<_> = self
+            .bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, body)| !body.enclosure)
+            .map(|(id, &body)| BoxShape::new(id, body, &projection))
+            .filter(|shape| shape.bounds.intersects(viewport))
+            .collect();
+        boxes
+            .iter()
+            .filter_map(|shape| {
+                let bounds = shape.bounds.intersect(viewport);
+                if !bounds.is_positive() || cover.is_some_and(|cover| cover.contains_rect(bounds)) {
+                    return None;
+                }
+                shape
+                    .faces
+                    .iter()
+                    .filter(|face| face.visible())
+                    .any(|face| {
+                        let bounds = Rect::from_points(&face.polygon).intersect(viewport);
+                        bounds.is_positive()
+                            && Occlusion::new(face, bounds, &boxes, shape.id)
+                                .visible_in(face, viewport, cover)
+                    })
+                    .then_some(shape.id)
+            })
+            .collect()
     }
 
     fn projection_for(&self, rect: Rect, camera: Camera) -> Projection {
@@ -409,11 +662,25 @@ impl Scene {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        project: &Project,
         view: &View,
         selected: Option<Selection>,
+        changed_files: &ChangedFiles,
+        highlights: Option<&[bool]>,
+        notes: &[Note],
+        service_note: Option<&Note>,
         rect: Rect,
         cover: Option<Rect>,
     ) -> Option<Interaction> {
+        if let Some(animation) = &self.animation {
+            let (camera, complete) = animation.at(ui.input(|input| input.time));
+            self.camera = camera;
+            if complete {
+                self.animation = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
         let response = ui.interact(
             rect,
             ui.scope_id().with("code_map_orbit"),
@@ -436,6 +703,8 @@ impl Scene {
         if response.dragged_by(primary)
             && let Some(pivot) = self.drag_pivot
         {
+            self.animation = None;
+            self.folder_press = None;
             self.camera.orbit(response.drag_motion(), pivot);
         }
         let hover = response
@@ -446,15 +715,60 @@ impl Scene {
         {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll != 0.0 {
+                self.animation = None;
+                self.folder_press = None;
                 self.camera
                     .zoom_at((scroll * 0.003).exp(), pos - rect.center());
             }
         }
         let painter = ui.painter_at(rect);
-        let palette = Palette::for_ui(ui);
+        let mut dimmed = painter.clone();
+        dimmed.multiply_opacity(0.5);
+        let changes: Vec<_> = (0..view.nodes.len())
+            .map(|id| view.changed(id, changed_files))
+            .collect();
+        let mut focus = include_changes(Focus::new(view, selected), view, &changes);
+        if let Some(highlights) = highlights {
+            let focus = focus.get_or_insert_with(|| Focus {
+                nodes: vec![false; view.nodes.len()],
+                edges: vec![false; view.edges.len()],
+                file: false,
+            });
+            for (visible, &matched) in focus.nodes.iter_mut().zip(highlights) {
+                *visible |= matched;
+            }
+            for (visible, edge) in focus.edges.iter_mut().zip(&view.edges) {
+                *visible |= highlights[edge.from] && highlights[edge.to];
+            }
+        }
+        let node_painter = |id| {
+            if focus.as_ref().is_none_or(|focus| focus.nodes[id]) {
+                &painter
+            } else {
+                &dimmed
+            }
+        };
+        let mut palette = Palette::for_ui(ui);
+        if palette.terminal_tint.is_none() {
+            palette.text = Color32::from_gray(if palette.surface.intensity() < 0.5 {
+                238
+            } else {
+                26
+            });
+            palette.text_secondary = palette.surface.lerp_to_gamma(palette.text, 0.69);
+        }
+        let show_detail = self.camera.zoom >= DETAIL_ZOOM;
         let projection = self.projection(rect);
         let home_projection = self.projection_for(rect, self.home);
-        draw_floor(&painter, &projection, palette, self.floor, &self.bodies);
+        let floor_painter = if focus.is_some() { &dimmed } else { &painter };
+        draw_floor(
+            floor_painter,
+            &projection,
+            palette,
+            self.floor,
+            &self.bodies,
+            node_painter,
+        );
 
         let mut boxes: Vec<_> = self
             .bodies
@@ -462,65 +776,66 @@ impl Scene {
             .enumerate()
             .map(|(id, &body)| BoxShape::new(id, body, &projection))
             .collect();
+        let tabs: Vec<_> = view
+            .nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(id, node)| {
+                DataTab::for_file(self.bodies[id], id, project.data_objects(node))
+            })
+            .collect();
+        let tab_for = |shape: &BoxShape| {
+            shape
+                .id
+                .checked_sub(view.nodes.len())
+                .and_then(|id| tabs.get(id))
+        };
+        // Keep graph nodes first so edge endpoints can still index them. The
+        // tabs also occlude connections and enclosure labels behind them.
+        boxes.extend(
+            tabs.iter()
+                .enumerate()
+                .map(|(id, tab)| BoxShape::new(view.nodes.len() + id, tab.body, &projection)),
+        );
         let headers: Vec<_> = boxes
             .iter()
             .filter(|shape| shape.enclosure)
             .filter_map(|shape| {
-                EnclosureLabel::new(&painter, shape, &view.nodes[shape.id], palette, rect)
+                EnclosureLabel::new(
+                    &painter,
+                    shape,
+                    &view.nodes[shape.id],
+                    palette,
+                    self.bodies[shape.id],
+                    (&projection, &home_projection),
+                    &boxes,
+                )
             })
             .collect();
 
-        let mut connections = Vec::new();
-        for (id, edge) in view.edges.iter().enumerate() {
-            let reverse = view
-                .edges
-                .iter()
-                .any(|other| other.from == edge.to && other.to == edge.from);
-            let Some(curve) = connection_curve(&boxes[edge.from], &boxes[edge.to], reverse) else {
-                continue;
-            };
-            let relevant = match selected {
-                Some(Selection::Node(node)) => [edge.from, edge.to]
-                    .iter()
-                    .any(|&end| end == node || view.nodes[end].parent == Some(node)),
-                Some(Selection::Edge(edge)) => edge == id,
-                None => true,
-            };
-            let anchor = curve_at(curve, 0.5);
-            let label = (relevant
-                && !boxes
-                    .iter()
-                    .any(|shape| !shape.enclosure && shape.contains(anchor))
-                && !headers.iter().any(|header| header.rect.contains(anchor)))
-            .then(|| {
-                let text = quantity(edge.count(), "import", "imports");
-                let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), palette.text);
-                let rect = Rect::from_center_size(anchor, galley.size() + vec2(12.0, 4.0));
-                (rect, galley)
-            });
-            connections.push(Connection {
-                id,
-                curve,
-                label,
-                relevant,
-            });
-        }
-
+        let connections = connections::build(view, &boxes, !show_detail, selected, focus.as_ref());
+        let badges = connections::badges(&painter, view, &connections, &boxes, &headers);
         boxes.sort_by(|a, b| a.depth.total_cmp(&b.depth));
         let hovered = hover.and_then(|pos| {
-            headers
+            if let Some(header) = headers.iter().rev().find(|header| header.contains(pos)) {
+                return Some(Selection::Node(header.id));
+            }
+            let card = boxes
                 .iter()
-                .rev()
-                .find(|header| header.rect.contains(pos))
-                .map(|header| Selection::Node(header.id))
-                .or_else(|| {
-                    boxes
-                        .iter()
-                        .rev()
-                        .find(|shape| !shape.enclosure && shape.contains(pos))
-                        .map(|shape| Selection::Node(shape.id))
-                })
-                .or_else(|| pick_connection(&connections, pos).map(Selection::Edge))
+                .filter(|shape| !shape.enclosure)
+                .filter_map(|shape| Some((shape.depth_at(pos)?, shape)))
+                .max_by(|(a, _), (b, _)| a.total_cmp(b))
+                .map(|(_, shape)| shape);
+            if let Some(tab) = card.and_then(tab_for) {
+                return Some(tab.selection);
+            }
+            let hit_radius = if card.is_some() { 3.0 } else { 7.0 };
+            badges
+                .iter()
+                .find(|badge| badge.rect.contains(pos))
+                .map(|badge| Selection::Edge(badge.id))
+                .or_else(|| connections::pick(&connections, pos, hit_radius).map(Selection::Edge))
+                .or_else(|| card.map(|shape| Selection::Node(shape.id)))
                 .or_else(|| {
                     boxes
                         .iter()
@@ -529,75 +844,92 @@ impl Scene {
                         .map(|shape| Selection::Node(shape.id))
                 })
         });
-        let node_active =
-            |id| selected == Some(Selection::Node(id)) || hovered == Some(Selection::Node(id));
-        for connection in &connections {
-            let active = selected == Some(Selection::Edge(connection.id))
-                || hovered == Some(Selection::Edge(connection.id));
-            let color = if connection.relevant || active {
-                palette.accent
-            } else {
-                palette.baseline
-            };
-            let width = if active {
-                2.8
-            } else if connection.relevant {
-                1.5
-            } else {
-                1.0
-            };
-            draw_edge(&painter, connection.curve, Stroke::new(width, color));
-        }
-        let active_edge = match selected.or(hovered) {
-            Some(Selection::Edge(id)) => view.edges.get(id),
-            _ => None,
+        let node_active = |node| {
+            changes[node]
+                || highlights.is_some_and(|matches| matches[node])
+                || [selected, hovered]
+                    .into_iter()
+                    .any(|selection| match selection {
+                        Some(Selection::Node(id) | Selection::DataObject(id, _)) => id == node,
+                        Some(Selection::Edge(id)) => {
+                            let edge = &view.edges[id];
+                            edge.from == node || edge.to == node
+                        }
+                        None => false,
+                    })
         };
         for shape in boxes.iter().filter(|shape| !shape.enclosure) {
-            let active = node_active(shape.id)
-                || active_edge.is_some_and(|edge| edge.from == shape.id || edge.to == shape.id);
-            let node = &view.nodes[shape.id];
-            draw_box(&painter, shape, node, palette, active);
-            if let Some(file) = &node.file
-                && shape.faces[3].visible()
-                && let Some(front) = LabelPlane::new(FILE_FRONT.map(|i| shape.corners[i]))
-            {
-                let body = self.bodies[shape.id];
-                let corners = body.corners();
-                // The home camera sets text layout. Only the glyph transform
-                // uses the live camera, so orbiting never changes the rows.
-                if let Some(home) =
-                    LabelPlane::new(FILE_FRONT.map(|i| home_projection.project(corners[i]).0))
-                {
-                    let text = FilePageText::layout(&painter, node, file, palette, &home);
-                    text.draw(&painter, palette, &front, &home, self.camera.zoom);
-                }
+            if let Some(tab) = tab_for(shape) {
+                let node = tab.selection.node().unwrap();
+                tab.draw(
+                    node_painter(node),
+                    shape,
+                    palette,
+                    [selected, hovered].contains(&Some(tab.selection)),
+                    (&projection, &home_projection),
+                );
+                continue;
             }
+            let node = &view.nodes[shape.id];
+            let painter = node_painter(shape.id);
+            let service = view
+                .service(shape.id)
+                .map(|service| external::color(service.kind, palette));
+            draw_box(
+                painter,
+                shape,
+                node,
+                palette,
+                node_active(shape.id),
+                service,
+            );
+            let mut text_palette = palette;
+            if let Some(color) = service {
+                text_palette.text_secondary = palette.text.lerp_to_gamma(color, 0.6);
+            }
+            draw_box_text(
+                painter,
+                shape,
+                node,
+                text_palette,
+                self.bodies[shape.id],
+                (&projection, &home_projection),
+                show_detail,
+                project
+                    .file_summary(node)
+                    .map(|summary| summary.brief.as_str()),
+            );
         }
 
         for shape in boxes.iter().filter(|shape| shape.enclosure) {
-            draw_enclosure(&painter, shape, palette, node_active(shape.id));
-        }
-
-        for connection in connections {
-            let Some((chip, galley)) = connection.label else {
-                continue;
-            };
-            let active = hovered == Some(Selection::Edge(connection.id))
-                || selected == Some(Selection::Edge(connection.id));
-            let outline = if active { palette.accent } else { palette.grid };
-            painter.rect(
-                chip,
-                4.0,
-                palette.surface,
-                Stroke::new(1.0, outline),
-                egui::StrokeKind::Inside,
+            draw_enclosure(
+                node_painter(shape.id),
+                shape,
+                palette,
+                node_active(shape.id),
             );
-            painter.galley(chip.center() - galley.size() * 0.5, galley, palette.text);
+        }
+        connections::draw(
+            (&painter, &dimmed),
+            view,
+            connections,
+            badges,
+            notes,
+            palette,
+            (selected, hovered),
+            focus.as_ref(),
+        );
+        // What a selected outside service is used for, under its box.
+        if let Some(Selection::Node(id)) = selected
+            && service_note.is_some()
+            && let Some(shape) = boxes.iter().find(|shape| shape.id == id)
+        {
+            connections::note(&painter, shape.bounds, service_note, palette, true);
         }
 
         for header in headers {
-            let active = node_active(header.id);
-            header.draw(&painter, palette, active);
+            let painter = node_painter(header.id);
+            header.draw(painter, palette);
         }
 
         if response.dragged() {
@@ -610,33 +942,124 @@ impl Scene {
             };
             response.clone().on_hover_cursor(cursor);
         }
+        if let Some(Selection::Edge(id)) = hovered
+            && self.drag_pivot.is_none()
+        {
+            response.clone().on_hover_ui_at_pointer(|ui| {
+                connections::tooltip(ui, project, view, id, palette);
+            });
+        }
+        if let Some(Selection::DataObject(id, index)) = hovered
+            && self.drag_pivot.is_none()
+        {
+            let objects = project.data_objects(&view.nodes[id]);
+            let tip = index.and_then(|index| objects.get(index)).map_or_else(
+                || {
+                    format!(
+                        "{} more data objects",
+                        objects.len() - data_objects::VISIBLE_TABS
+                    )
+                },
+                |object| object.name.clone(),
+            );
+            response.clone().on_hover_text(tip);
+        }
         if response.clicked() {
-            Some(Interaction {
-                selection: hovered?,
-                open: response.double_clicked() || response.triple_clicked(),
-                pointer: hover?,
-            })
+            let pointer = hover?;
+            let open = response.double_clicked() || response.triple_clicked();
+            let repeated_folder = self.folder_press.filter(|&(id, pos)| {
+                open && selected == Some(Selection::Node(id)) && pointer.distance(pos) <= 8.0
+            });
+            if let Some(selection) = repeated_folder
+                .map(|(id, _)| Selection::Node(id))
+                .or(hovered)
+            {
+                Some(Interaction::Select {
+                    selection,
+                    open,
+                    pointer,
+                })
+            } else {
+                self.animation = None;
+                self.folder_press = None;
+                Some(Interaction::Deselect)
+            }
         } else {
             None
         }
     }
 }
 
-pub(super) struct Interaction {
-    pub selection: Selection,
-    pub open: bool,
-    pub pointer: Pos2,
+struct Focus {
+    nodes: Vec<bool>,
+    edges: Vec<bool>,
+    file: bool,
+}
+
+fn include_changes(focus: Option<Focus>, view: &View, changes: &[bool]) -> Option<Focus> {
+    if !changes.iter().any(|&changed| changed) {
+        return focus;
+    }
+    let mut focus = focus.unwrap_or_else(|| Focus {
+        nodes: vec![false; view.nodes.len()],
+        edges: vec![false; view.edges.len()],
+        file: false,
+    });
+    for (node, &changed) in focus.nodes.iter_mut().zip(changes) {
+        *node |= changed;
+    }
+    for (visible, edge) in focus.edges.iter_mut().zip(&view.edges) {
+        *visible |= changes[edge.from] && changes[edge.to];
+    }
+    Some(focus)
+}
+
+impl Focus {
+    fn new(view: &View, selected: Option<Selection>) -> Option<Self> {
+        let id = selected.and_then(Selection::node)?;
+        let selected = &view.nodes[id];
+        let mut nodes = vec![false; view.nodes.len()];
+        let mut edges = vec![false; view.edges.len()];
+        nodes[id] = true;
+        let file = !matches!(selected.kind, Kind::Folder);
+        if file {
+            for (index, (visible, edge)) in edges.iter_mut().zip(&view.edges).enumerate() {
+                if !view.is_bundle(index) && (edge.from == id || edge.to == id) {
+                    nodes[edge.from] = true;
+                    nodes[edge.to] = true;
+                    *visible = true;
+                }
+            }
+        } else {
+            nodes[selected.children.clone()].fill(true);
+            for (index, (visible, edge)) in edges.iter_mut().zip(&view.edges).enumerate() {
+                if index >= view.external_edge_start && nodes[edge.from] {
+                    nodes[edge.to] = true;
+                }
+                *visible = nodes[edge.from] && nodes[edge.to];
+            }
+        }
+        Some(Self { nodes, edges, file })
+    }
+}
+
+pub(super) enum Interaction {
+    Select {
+        selection: Selection,
+        open: bool,
+        pointer: Pos2,
+    },
+    Deselect,
 }
 
 fn layout_bodies(view: &View) -> Vec<Body> {
-    let mut bodies: Vec<_> = view
-        .nodes
+    let mut bodies: Vec<_> = view.nodes[..view.external_node_start]
         .iter()
         .map(|node| Body::for_node(Point::default(), 1.0, node))
         .collect();
     let mut indices = vec![None; view.nodes.len()];
     let mut primary = Vec::new();
-    for (id, node) in view.nodes.iter().enumerate() {
+    for (id, node) in view.nodes[..view.external_node_start].iter().enumerate() {
         if node.children.is_empty() {
             indices[id] = Some(primary.len());
             primary.push(id);
@@ -644,22 +1067,87 @@ fn layout_bodies(view: &View) -> Vec<Body> {
     }
 
     let radii: Vec<_> = primary.iter().map(|&id| bodies[id].half.length()).collect();
-    let edges = view
-        .edges
+    let edges = view.edges[..view.bundle_start]
         .iter()
         .filter_map(|edge| Some((indices[edge.from]?, indices[edge.to]?, edge.count())));
-    for (id, center) in primary.into_iter().zip(layout::positions(&radii, edges)) {
+    let parents: Vec<_> = primary.iter().map(|&id| view.nodes[id].parent).collect();
+    let centers = layout::grouped_positions(&radii, &parents, edges);
+    for (id, center) in primary.into_iter().zip(centers) {
         bodies[id].center = bodies[id].center + center;
+        // Larger file faces should not move the layout's depth coordinates.
+        if matches!(view.nodes[id].kind, Kind::File(_)) {
+            bodies[id].half.x *= FILE_FACE_ENLARGEMENT;
+            bodies[id].half.y *= FILE_FACE_ENLARGEMENT;
+        }
     }
 
-    // Bounds follow the graph. They have no forces, mass or influence on the
-    // camera fit, even when imports pull members toward another directory.
-    for (id, node) in view.nodes.iter().enumerate() {
+    // Enclosures follow the solved positions and do not affect camera fit.
+    for (id, node) in view.nodes[..view.external_node_start].iter().enumerate() {
         if !node.children.is_empty() {
             bodies[id] = Body::enclosing(&bodies[node.children.clone()]);
         }
     }
+    layout_services(view, &mut bodies);
     bodies
+}
+
+fn layout_services(view: &View, bodies: &mut Vec<Body>) {
+    let ground = bodies
+        .iter()
+        .filter(|body| !body.enclosure)
+        .map(|body| body.center.y - body.half.y)
+        .fold(0.0_f32, f32::min);
+    for id in view.external_node_start..view.nodes.len() {
+        let service = view.service(id).unwrap();
+        let mut sum = Point::default();
+        let mut weight = 0.0;
+        for edge in view.edges[view.external_edge_start..]
+            .iter()
+            .filter(|edge| edge.to == id)
+        {
+            let count = edge
+                .references
+                .chunk_by(|a, b| a.source == b.source)
+                .count() as f32;
+            sum = sum + bodies[edge.from].center * count;
+            weight += count;
+        }
+        let average = sum * weight.max(1.0).recip();
+        let y = ground - 4.0 - (service.files as f32).ln_1p() * 2.7;
+        let mut body = Body::for_node(Point::new(average.x, y, average.z), 1.0, &view.nodes[id]);
+        let clear = |candidate: Point| {
+            bodies[view.external_node_start..].iter().all(|other| {
+                let offset = other.center - candidate;
+                let clearance = other.half + body.half + Point::new(1.4, 1.0, 1.2);
+                offset.x.abs() >= clearance.x
+                    || offset.y.abs() >= clearance.y
+                    || offset.z.abs() >= clearance.z
+            })
+        };
+        // Prefer the consumers' horizontal position, then walk a small grid
+        // around that position when multiple foundations share the same spot.
+        if !clear(body.center) {
+            let center = body.center;
+            'search: for radius in 1_i32.. {
+                for (x, z) in [
+                    (radius, 0),
+                    (-radius, 0),
+                    (0, radius),
+                    (0, -radius),
+                    (radius, radius),
+                    (-radius, -radius),
+                ] {
+                    let candidate = center
+                        + Point::new(x as f32 * (SERVICE_HALF.x * 2.0 + 1.5), 0.0, z as f32 * 4.4);
+                    if clear(candidate) {
+                        body.center = candidate;
+                        break 'search;
+                    }
+                }
+            }
+        }
+        bodies.push(body);
+    }
 }
 
 fn initial_view(bodies: &[Body], distance: f32) -> (Camera, Rect) {
@@ -711,12 +1199,13 @@ fn initial_view(bodies: &[Body], distance: f32) -> (Camera, Rect) {
     best
 }
 
-fn draw_floor(
+fn draw_floor<'a>(
     painter: &egui::Painter,
     projection: &Projection,
     palette: Palette,
     floor: f32,
     bodies: &[Body],
+    node_painter: impl Fn(usize) -> &'a egui::Painter,
 ) {
     let extent = bodies
         .iter()
@@ -724,7 +1213,7 @@ fn draw_floor(
         .fold(4.0, f32::max)
         + 3.0;
     let limit = (extent / 2.0).ceil() as i32;
-    let stroke = Stroke::new(1.0, palette.plane.lerp_to_gamma(palette.grid, 0.56));
+    let stroke = Stroke::new(1.0, palette.plane.lerp_to_gamma(palette.grid, 0.38));
     for i in -limit..=limit {
         let n = i as f32 * 2.0;
         for (start, end) in [
@@ -737,51 +1226,21 @@ fn draw_floor(
             );
         }
     }
-    for body in bodies.iter().filter(|body| !body.enclosure) {
+    for (id, body) in bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, body)| !body.enclosure)
+    {
         let point = body.center;
         let foot = projection.project(Point::new(point.x, floor, point.z)).0;
         let base = projection
             .project(point + Point::new(0.0, -body.half.y, 0.0))
             .0;
-        let color = palette.plane.lerp_to_gamma(palette.baseline, 0.68);
+        let color = palette.plane.lerp_to_gamma(palette.text, 0.12);
+        let painter = node_painter(id);
         painter.line_segment([foot, base], Stroke::new(1.0, color));
-        painter.circle_filled(foot, 2.3, color);
+        painter.circle_filled(foot, 1.7, color);
     }
-}
-
-struct Connection {
-    id: usize,
-    curve: [Pos2; 3],
-    label: Option<(Rect, Arc<egui::Galley>)>,
-    relevant: bool,
-}
-
-fn pick_connection(connections: &[Connection], pos: Pos2) -> Option<usize> {
-    if let Some(connection) = connections.iter().rev().find(|connection| {
-        connection
-            .label
-            .as_ref()
-            .is_some_and(|(rect, _)| rect.contains(pos))
-    }) {
-        return Some(connection.id);
-    }
-
-    connections
-        .iter()
-        .filter_map(|connection| {
-            // The curve bends only slightly. A short polyline is enough for a
-            // generous hit area while preserving the canvas's drag behavior.
-            let mut last = connection.curve[0];
-            let mut nearest = f32::INFINITY;
-            for step in 1..=12 {
-                let next = curve_at(connection.curve, step as f32 / 12.0);
-                nearest = nearest.min(segment_distance(pos, last, next));
-                last = next;
-            }
-            (nearest <= 7.0).then_some((nearest, connection.id))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, id)| id)
 }
 
 fn segment_distance(pos: Pos2, start: Pos2, end: Pos2) -> f32 {
@@ -790,46 +1249,11 @@ fn segment_distance(pos: Pos2, start: Pos2, end: Pos2) -> f32 {
     pos.distance(start + segment * along)
 }
 
-fn curve_at([start, control, end]: [Pos2; 3], t: f32) -> Pos2 {
-    start.lerp(control, t).lerp(control.lerp(end, t), t)
-}
-
-fn connection_curve(from: &BoxShape, to: &BoxShape, reverse: bool) -> Option<[Pos2; 3]> {
-    let delta = to.center - from.center;
-    let normal = vec2(-delta.y, delta.x).normalized();
-    let anchor = from.center + delta * 0.5 + normal * if reverse { 30.0 } else { 13.0 };
-    let start = from.port(anchor);
-    let end = to.port(anchor);
-    let control = anchor + normal * if reverse { 20.0 } else { 8.0 };
-    ((end - start).length() >= 8.0).then_some([start, control, end])
-}
-
-fn draw_edge(painter: &egui::Painter, curve: [Pos2; 3], stroke: Stroke) {
-    painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
-        curve,
-        false,
-        Color32::TRANSPARENT,
-        stroke,
-    ));
-    let [_, control, end] = curve;
-    let direction = (end - control).normalized();
-    let side = vec2(-direction.y, direction.x);
-    painter.add(Shape::convex_polygon(
-        vec![
-            end,
-            end - direction * 8.0 + side * 3.3,
-            end - direction * 8.0 - side * 3.3,
-        ],
-        stroke.color,
-        Stroke::NONE,
-    ));
-}
-
 fn draw_enclosure(painter: &egui::Painter, shape: &BoxShape, palette: Palette, active: bool) {
     let color = if active {
         palette.accent
     } else {
-        palette.text_secondary.gamma_multiply(0.55)
+        palette.plane.lerp_to_gamma(palette.text, 0.26)
     };
     let radius = if active { 1.55 } else { 1.1 };
     for (a, b) in BOX_EDGES {
@@ -846,79 +1270,113 @@ fn draw_enclosure(painter: &egui::Painter, shape: &BoxShape, palette: Palette, a
     }
 }
 
-struct EnclosureLabel {
+struct EnclosureLabel<'a> {
     id: usize,
     rect: Rect,
+    title_area: [Pos2; 4],
+    detail_area: Option<[Pos2; 4]>,
+    face: FaceText<'a>,
     title: Arc<egui::Galley>,
-    detail: Arc<egui::Galley>,
+    detail: Option<FittedText>,
+    occlusion: Occlusion,
 }
 
-impl EnclosureLabel {
+impl<'a> EnclosureLabel<'a> {
+    const MARGIN: Vec2 = vec2(7.0, 6.0);
+    const GAP: f32 = 2.0;
+
     fn new(
         painter: &egui::Painter,
         shape: &BoxShape,
         node: &Node,
         palette: Palette,
-        viewport: Rect,
+        body: Body,
+        (projection, home): (&'a Projection, &Projection),
+        boxes: &[BoxShape],
     ) -> Option<Self> {
-        if !shape.bounds.intersects(viewport) {
+        if !shape.faces[3].visible() || !shape.bounds.intersects(painter.clip_rect()) {
             return None;
         }
-        let width = (viewport.width() - 12.0).min(148.0);
-        if width < 30.0 {
-            return None;
-        }
-        let title = face_label(
-            painter,
-            &node.scope.name,
-            NODE_TITLE_SIZE,
-            palette.text,
-            width,
-            1,
-        );
-        let detail = face_label(
+        let corners = body.corners();
+        let front = FILE_FRONT.map(|i| corners[i]);
+        // The fixed layout is measured in the home view, just like a file card.
+        let size =
+            projected_face_size(front.map(|point| home.project(point).0)).max(vec2(70.0, 48.0));
+        let face = FaceText::new(front, size, projection);
+        let available = size - 2.0 * Self::MARGIN;
+        let width = available.x.min(146.0);
+        let title = section_title(painter, node, palette.text, width, egui::Align::Min);
+        let detail = fit_subtext(
             painter,
             description(node),
-            NODE_DETAIL_SIZE,
             palette.text_secondary,
             width,
-            2,
+            (available.y - title.size().y - Self::GAP).min(27.0),
+            egui::Align::Min,
         );
-        let size = vec2(
-            title.size().x.max(detail.size().x) + 10.0,
-            title.size().y + detail.size().y + 6.0,
-        );
-        let x = shape.bounds.center().x.clamp(
-            viewport.left() + size.x * 0.5,
-            viewport.right() - size.x * 0.5,
-        );
-        let y = (shape.bounds.top() - size.y + 3.0).max(viewport.top());
-        let rect = Rect::from_min_size(Pos2::new(x - size.x * 0.5, y), size);
+        // Hit-test the text bands so the vacant part of a transparent label
+        // doesn't intercept clicks on files and arrows behind it.
+        let text_area = |start: Vec2, size: Vec2| {
+            let margin = vec2(1.0, 1.0);
+            let low = start - margin;
+            let high = start + size + margin;
+            [low, vec2(high.x, low.y), high, vec2(low.x, high.y)].map(|point| face.project(point))
+        };
+        let title_area = text_area(Self::MARGIN, title.size());
+        let detail_area = detail.as_ref().map(|detail| {
+            text_area(
+                Self::MARGIN + vec2(0.0, title.size().y + Self::GAP),
+                detail.size(),
+            )
+        });
+        let title_rect = Rect::from_points(&title_area);
+        let rect = detail_area
+            .as_ref()
+            .map_or(title_rect, |area| title_rect.union(Rect::from_points(area)));
         Some(Self {
             id: shape.id,
             rect,
+            title_area,
+            detail_area,
+            face,
             title,
             detail,
+            occlusion: Occlusion::new(&shape.faces[3], rect.expand(1.0), boxes, shape.id),
         })
     }
 
-    fn draw(self, painter: &egui::Painter, palette: Palette, active: bool) {
-        let border = if active {
-            palette.accent
-        } else {
-            palette.baseline
+    fn contains(&self, pos: Pos2) -> bool {
+        let contains = |area: &[Pos2; 4]| {
+            area.iter()
+                .enumerate()
+                .all(|(i, &a)| cross(area[(i + 1) % 4] - a, pos - a) >= 0.0)
         };
-        painter.rect(
-            self.rect,
-            4.0,
-            palette.surface,
-            Stroke::new(1.0, border),
-            egui::StrokeKind::Inside,
+        self.rect.contains(pos)
+            && !self.occlusion.contains(pos)
+            && (contains(&self.title_area) || self.detail_area.as_ref().is_some_and(contains))
+    }
+
+    fn draw(self, painter: &egui::Painter, palette: Palette) {
+        let title_size = self.title.size();
+        self.face.paint_clipped(
+            painter,
+            self.title,
+            palette.text,
+            Self::MARGIN + title_size * 0.5,
+            1.0,
+            Some(&self.occlusion),
         );
-        let title_pos = self.rect.center_top() + vec2(0.0, 3.0);
-        let detail_pos = title_pos + vec2(0.0, self.title.size().y);
-        painter.galley(title_pos, self.title, palette.text);
-        painter.galley(detail_pos, self.detail, palette.text_secondary);
+        if let Some(detail) = self.detail {
+            let position = Self::MARGIN + vec2(0.0, title_size.y + Self::GAP) + detail.size() * 0.5;
+            self.face.paint_clipped(
+                painter,
+                detail.galley,
+                palette.text_secondary,
+                position,
+                detail.scale,
+                Some(&self.occlusion),
+            );
+        }
     }
 }
 
@@ -928,18 +1386,26 @@ fn draw_box(
     node: &Node,
     palette: Palette,
     active: bool,
+    service: Option<Color32>,
 ) {
     let tint = match node.kind {
         Kind::File(_) => palette.baseline,
         Kind::Folder => palette.accent,
+        Kind::External(_) => service.unwrap_or(palette.baseline),
     };
     let outline = Stroke::new(
-        if active { 1.7 } else { 1.0 },
         if active {
+            1.9
+        } else if service.is_some() {
+            1.45
+        } else {
+            1.0
+        },
+        service.unwrap_or(if active {
             palette.accent
         } else {
             palette.baseline
-        },
+        }),
     );
     for (index, face) in shape
         .faces
@@ -951,35 +1417,78 @@ fn draw_box(
             0.015
         } else {
             face.shade
-        } + if active { 0.12 } else { 0.0 };
+        } + if active {
+            0.12
+        } else if service.is_some() {
+            0.10
+        } else {
+            0.0
+        };
         painter.add(Shape::convex_polygon(
             face.polygon.to_vec(),
             palette.surface.lerp_to_gamma(tint, tone),
             outline,
         ));
     }
+}
+
+fn draw_box_text(
+    painter: &egui::Painter,
+    shape: &BoxShape,
+    node: &Node,
+    palette: Palette,
+    body: Body,
+    (projection, home): (&Projection, &Projection),
+    show_detail: bool,
+    generated: Option<&str>,
+) {
+    let corners = body.corners();
+    let reference = projected_face_size(FILE_FRONT.map(|i| home.project(corners[i]).0));
     if let Some(file) = &node.file {
-        if file.lines.is_some_and(|lines| lines > MAX_THICKNESS_LINES) {
-            for (face, corners) in [(2, [5, 6, 2, 1]), (4, [7, 4, 0, 3])] {
-                if shape.faces[face].visible()
-                    && let Some(side) = LabelPlane::new(corners.map(|i| shape.corners[i]))
-                {
-                    side.draw_overflow(painter, palette.text);
+        if shape.faces[3].visible() {
+            let page = FilePageText::layout(
+                painter,
+                node,
+                file,
+                palette,
+                reference,
+                show_detail,
+                generated,
+            );
+            let front = FaceText::new(FILE_FRONT.map(|i| corners[i]), page.size, projection);
+            page.draw(painter, palette, &front);
+        }
+        if show_detail && file.lines.is_some_and(|lines| lines > MAX_THICKNESS_LINES) {
+            for i in [1, 3] {
+                if shape.faces[i + 1].visible() {
+                    let size = vec2(28.0, 54.0);
+                    let side =
+                        FaceText::new(VERTICAL_FACES[i].map(|id| corners[id]), size, projection);
+                    let marker = face_label(painter, "…", 9.0, palette.text, size.x, 1);
+                    side.paint(painter, marker, palette.text, size * 0.5);
                 }
             }
         }
         return;
     }
-    // Label the broadest vertical face visible from the current angle.
-    const FRONT_CORNERS: [[usize; 4]; 4] = [[4, 5, 1, 0], [5, 6, 2, 1], [6, 7, 3, 2], [7, 4, 0, 3]];
-    let front = FRONT_CORNERS
+
+    // A folder can be read from any vertical side. Its label keeps the same
+    // layout when the visible side switches.
+    let front = VERTICAL_FACES
         .into_iter()
         .enumerate()
         .filter(|(i, _)| shape.faces[i + 1].visible())
-        .filter_map(|(_, corners)| LabelPlane::new(corners.map(|i| shape.corners[i])))
-        .max_by(|a, b| a.usable_area().total_cmp(&b.usable_area()));
-    if let Some(front) = front {
-        front.draw(painter, node, palette.text);
+        .max_by(|(_, a), (_, b)| {
+            let area = |ids: [usize; 4]| {
+                let [a, b, c, d] = ids.map(|id| shape.corners[id]);
+                cross(b - a, c - a).abs() + cross(c - a, d - a).abs()
+            };
+            area(*a).total_cmp(&area(*b))
+        });
+    if let Some((_, face)) = front {
+        let size = reference.max(vec2(54.0, 42.0));
+        let face = FaceText::new(face.map(|i| corners[i]), size, projection);
+        draw_folder_text(painter, node, palette, &face);
     }
 }
 
@@ -991,242 +1500,390 @@ fn description(node: &Node) -> &str {
     }
 }
 
-struct LabelPlane {
-    center: Pos2,
-    across: Vec2,
-    down: Vec2,
-    width: f32,
-    height: f32,
+fn projected_face_size([tl, tr, br, bl]: [Pos2; 4]) -> Vec2 {
+    vec2(
+        tl.distance(tr).min(bl.distance(br)),
+        tl.distance(bl).min(tr.distance(br)),
+    )
 }
 
-impl LabelPlane {
-    fn new([tl, tr, br, bl]: [Pos2; 4]) -> Option<Self> {
-        // The axes carry the face's angle and shear. Unit screen-space
-        // lengths keep the glyphs the same size when the camera zooms.
-        let mut across = ((tr - tl) + (br - bl)).normalized();
-        let down = ((bl - tl) + (br - tr)).normalized();
-        if across.x < 0.0 {
-            across = -across;
+struct FaceText<'a> {
+    top_left: Point,
+    across: Point,
+    down: Point,
+    size: Vec2,
+    projection: &'a Projection,
+}
+
+impl<'a> FaceText<'a> {
+    fn new([tl, tr, br, bl]: [Point; 4], size: Vec2, projection: &'a Projection) -> Self {
+        let (left, right, bottom) = if projection.project(tl).0.x <= projection.project(tr).0.x {
+            (tl, tr, bl)
+        } else {
+            (tr, tl, br)
+        };
+        Self {
+            top_left: left,
+            across: right - left,
+            down: bottom - left,
+            size,
+            projection,
         }
-        let determinant = cross(across, down);
-        if determinant.abs() < 0.25 {
-            return None;
-        }
-        let center = tl.lerp(br, 0.5).lerp(tr.lerp(bl, 0.5), 0.5);
-        // Use the tightest corner distances in this basis so the label stays
-        // inside the face even when its far edge is smaller in perspective.
-        let mut half_width = f32::INFINITY;
-        let mut half_height = f32::INFINITY;
-        for corner in [tl, tr, br, bl] {
-            let delta = corner - center;
-            half_width = half_width.min((cross(delta, down) / determinant).abs());
-            half_height = half_height.min((cross(across, delta) / determinant).abs());
-        }
-        Some(Self {
-            center,
-            across,
-            down,
-            width: half_width * 2.0 - FACE_PADDING.x,
-            height: half_height * 2.0 - FACE_PADDING.y,
-        })
     }
 
-    fn usable_area(&self) -> f32 {
-        self.width.max(0.0) * self.height.max(0.0)
+    fn project(&self, pos: Vec2) -> Pos2 {
+        let uv = pos / self.size;
+        self.projection
+            .project(self.top_left + self.across * uv.x + self.down * uv.y)
+            .0
     }
 
-    fn draw_overflow(&self, painter: &egui::Painter, color: Color32) {
-        let galley = face_label(painter, "…", 9.0, color, self.width.max(7.0), 1);
-        if !galley.elided
-            && galley.rect.width() <= self.width + 3.0
-            && galley.rect.height() <= self.height
+    fn paint(
+        &self,
+        painter: &egui::Painter,
+        galley: Arc<egui::Galley>,
+        color: Color32,
+        center: Vec2,
+    ) {
+        self.paint_scaled(painter, galley, color, center, 1.0);
+    }
+
+    fn paint_scaled(
+        &self,
+        painter: &egui::Painter,
+        galley: Arc<egui::Galley>,
+        color: Color32,
+        center: Vec2,
+        scale: f32,
+    ) {
+        self.paint_clipped(painter, galley, color, center, scale, None);
+    }
+
+    fn paint_clipped(
+        &self,
+        painter: &egui::Painter,
+        mut galley: Arc<egui::Galley>,
+        color: Color32,
+        center: Vec2,
+        scale: f32,
+        occlusion: Option<&Occlusion>,
+    ) {
+        // Project glyph vertices from the same plane as the box's geometry.
+        // The font atlas and the text layout remain in face-local coordinates.
+        let origin = self.project(center);
+        let screen_origin = if occlusion.is_some()
+            && painter
+                .ctx()
+                .tessellation_options(|options| options.round_text_to_pixels)
         {
-            paint_face_text(painter, galley, color, self, Vec2::ZERO);
+            origin.round_to_pixels(painter.pixels_per_point())
+        } else {
+            origin
+        }
+        .to_vec2();
+        let shift = center - scale * galley.rect.center().to_vec2();
+        let galley_mut = Arc::make_mut(&mut galley);
+        galley_mut.mesh_bounds = Rect::NOTHING;
+        galley_mut.num_vertices = 0;
+        galley_mut.num_indices = 0;
+        for placed in &mut galley_mut.rows {
+            let offset = scale * placed.pos.to_vec2() + shift;
+            placed.pos = Pos2::ZERO;
+            let row = Arc::make_mut(&mut placed.row);
+            row.visuals.mesh_bounds = Rect::NOTHING;
+            for vertex in &mut row.visuals.mesh.vertices {
+                vertex.pos =
+                    (self.project(scale * vertex.pos.to_vec2() + offset) - origin).to_pos2();
+                row.visuals.mesh_bounds.extend_with(vertex.pos);
+            }
+            if let Some(occlusion) = occlusion
+                .filter(|mask| mask.intersects(row.visuals.mesh_bounds.translate(screen_origin)))
+            {
+                // Preserve color glyphs before clipping changes their original
+                // vertex numbers, which egui uses to find their colors.
+                if row.glyphs.iter().any(|glyph| glyph.is_color) {
+                    for i in row.visuals.glyph_vertex_range.clone() {
+                        let glyph = row
+                            .glyphs
+                            .partition_point(|glyph| glyph.first_vertex as usize <= i);
+                        if glyph
+                            .checked_sub(1)
+                            .and_then(|i| row.glyphs.get(i))
+                            .is_some_and(|glyph| glyph.is_color && !glyph.uv_rect.is_nothing())
+                        {
+                            let vertex = &mut row.visuals.mesh.vertices[i];
+                            vertex.color = Color32::from_white_alpha(vertex.color.a());
+                        }
+                    }
+                }
+                let mesh = &mut row.visuals.mesh;
+                (mesh.vertices, mesh.indices) =
+                    occlusion.clip(&mesh.vertices, &mesh.indices, screen_origin);
+                row.visuals.mesh_bounds = mesh.calc_bounds();
+                row.visuals.glyph_vertex_range = 0..0;
+            }
+            galley_mut.num_vertices += row.visuals.mesh.vertices.len();
+            galley_mut.num_indices += row.visuals.mesh.indices.len();
+            galley_mut.mesh_bounds = galley_mut.mesh_bounds.union(row.visuals.mesh_bounds);
+        }
+        galley_mut.rect = galley_mut.mesh_bounds;
+        if galley_mut.num_indices != 0 {
+            painter.galley(origin, galley, color);
         }
     }
+}
 
-    fn draw(&self, painter: &egui::Painter, node: &Node, color: Color32) {
-        if self.width < NODE_TITLE_SIZE {
-            return;
-        }
-        let title = face_label(
+fn draw_folder_text(painter: &egui::Painter, node: &Node, palette: Palette, face: &FaceText<'_>) {
+    let width = face.size.x - FACE_PADDING.x;
+    let height = face.size.y - FACE_PADDING.y;
+    let title = if matches!(node.kind, Kind::External(_)) {
+        fit_text(
             painter,
             &node.scope.name,
+            palette.text,
+            vec2(width, height * 0.66),
             NODE_TITLE_SIZE,
-            color,
-            self.width,
-            1,
+            egui::Align::Center,
+        )
+    } else {
+        FittedText {
+            galley: section_title(painter, node, palette.text, width, egui::Align::Center),
+            scale: 1.0,
+        }
+    };
+    let gap = 2.0;
+    let detail = fit_subtext(
+        painter,
+        description(node),
+        palette.text_secondary,
+        width,
+        height - title.size().y - gap,
+        egui::Align::Center,
+    );
+    let center = face.size * 0.5;
+    if let Some(detail) = detail {
+        let title_center = center - vec2(0.0, (detail.size().y + gap) * 0.5);
+        let detail_center = center + vec2(0.0, (title.size().y + gap) * 0.5);
+        face.paint_scaled(
+            painter,
+            title.galley,
+            palette.text,
+            title_center,
+            title.scale,
         );
-        let title_height = title.rect.height();
-        if title_height > self.height {
-            return;
-        }
-        let gap = 2.0;
-        let remaining = self.height - title_height - gap;
-        let font = FontId::proportional(NODE_DETAIL_SIZE);
-        let row_height = painter.fonts_mut(|fonts| fonts.row_height(&font));
-        let max_rows = ((remaining / row_height) as usize).min(3);
-        let detail = (1..=max_rows)
-            .rev()
-            .map(|rows| {
-                face_label(
-                    painter,
-                    description(node),
-                    NODE_DETAIL_SIZE,
-                    color,
-                    self.width,
-                    rows,
-                )
-            })
-            .find(|galley| galley.rect.height() <= remaining && !galley.is_empty());
-
-        if let Some(detail) = detail {
-            let title_position = -(detail.rect.height() + gap) * 0.5;
-            let detail_position = (title_height + gap) * 0.5;
-            paint_face_text(painter, title, color, self, vec2(0.0, title_position));
-            paint_face_text(painter, detail, color, self, vec2(0.0, detail_position));
-        } else {
-            paint_face_text(painter, title, color, self, Vec2::ZERO);
-        }
+        face.paint_scaled(
+            painter,
+            detail.galley,
+            palette.text_secondary,
+            detail_center,
+            detail.scale,
+        );
+    } else {
+        face.paint_scaled(painter, title.galley, palette.text, center, title.scale);
     }
+}
+
+fn section_title(
+    painter: &egui::Painter,
+    node: &Node,
+    color: Color32,
+    width: f32,
+    align: egui::Align,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        node.scope.name.clone(),
+        FontId::proportional(NODE_TITLE_SIZE),
+        color,
+        width,
+    );
+    job.halign = align;
+    job.wrap.max_rows = 1;
+    if node.kind == Kind::Folder {
+        job.sections[0].format.underline = Stroke::new(0.8, color);
+    }
+    painter.layout_job(job)
 }
 
 struct FilePageText {
-    title: Arc<egui::Galley>,
-    body: Option<Arc<egui::Galley>>,
-    footer: Option<Arc<egui::Galley>>,
+    size: Vec2,
+    title: FittedText,
+    body: Option<FittedText>,
+    footer: Option<FittedText>,
 }
 
 impl FilePageText {
     const GAP: f32 = 2.0;
-    const INDENT: f32 = 6.0;
 
     fn layout(
         painter: &egui::Painter,
         node: &Node,
         file: &FileCard,
         palette: Palette,
-        home: &LabelPlane,
+        reference: Vec2,
+        show_detail: bool,
+        generated: Option<&str>,
     ) -> Self {
-        // Prepare the same text even for small cards, so zooming in can
-        // reveal it without choosing a new paragraph or metadata format.
-        let width = home.width.max(52.0);
-        let height = home.height.max(57.0);
-        let title = aligned_face_label(
+        // Lay out the file using its home view. The live camera projects this
+        // layout as a whole, so line breaks and metadata never change in flight.
+        let content = (reference - FACE_PADDING).max(vec2(52.0, 57.0));
+        let [width, height] = [content.x, content.y];
+        let title = fit_text(
             painter,
             &node.scope.name,
-            NODE_TITLE_SIZE,
             palette.text,
-            width,
-            1,
+            vec2(width, (height * 0.42).min(36.0)),
+            NODE_TITLE_SIZE,
             egui::Align::Min,
         );
-        let remaining = height - title.rect.height() - Self::GAP;
-        let text = if node.summary.is_empty() {
-            &file.preview
-        } else {
-            &node.summary
-        };
-        let row_height =
-            painter.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(NODE_DETAIL_SIZE)));
+        let size = content + FACE_PADDING;
+        if !show_detail {
+            return Self {
+                size,
+                title,
+                body: None,
+                footer: None,
+            };
+        }
+        let remaining = height - title.size().y - Self::GAP;
+        let text = generated.unwrap_or_else(|| {
+            if node.summary.is_empty() {
+                &file.preview
+            } else {
+                &node.summary
+            }
+        });
         let reserve = if text.is_empty() {
             0.0
         } else {
-            row_height + Self::GAP
+            remaining * 0.42 + Self::GAP
         };
-        let footer = page_footer(
-            painter,
-            file,
-            palette.text_secondary,
-            width,
-            remaining - reserve,
-        )
-        .or_else(|| page_footer(painter, file, palette.text_secondary, width, remaining));
+        let footer_height = remaining - reserve;
+        let footer = page_footer(painter, file, palette.text_secondary, width, footer_height)
+            .or_else(|| page_footer(painter, file, palette.text_secondary, width, remaining))
+            .map(|galley| FittedText {
+                scale: (footer_height / galley.size().y).min(1.0),
+                galley,
+            });
         let body_height = remaining
             - footer
                 .as_ref()
-                .map_or(0.0, |galley| galley.rect.height() + Self::GAP);
-        let max_rows = ((body_height / row_height) as usize).min(4);
-        let body = (1..=max_rows)
-            .rev()
-            .map(|rows| {
-                aligned_face_label(
-                    painter,
-                    text,
-                    NODE_DETAIL_SIZE,
-                    palette.text,
-                    width - Self::INDENT,
-                    rows,
-                    egui::Align::Min,
-                )
-            })
-            .find(|galley| galley.rect.height() <= body_height && !galley.is_empty());
+                .map_or(0.0, |footer| footer.size().y + Self::GAP);
+        let body = fit_subtext(
+            painter,
+            text,
+            palette.text_secondary,
+            width,
+            body_height,
+            egui::Align::Min,
+        );
         Self {
+            size,
             title,
             body,
             footer,
         }
     }
 
-    fn draw(
-        self,
-        painter: &egui::Painter,
-        palette: Palette,
-        face: &LabelPlane,
-        home: &LabelPlane,
-        zoom: f32,
-    ) {
-        let face_size = vec2(face.width, face.height) + FACE_PADDING;
-        // Keep perspective foreshortening, but take zoom out of the glyph scale.
-        let home_size = vec2(home.width, home.height) + FACE_PADDING;
-        let scale = face_size / home_size / zoom;
-        let extent = face_size - FACE_PADDING * scale;
-        let title_size = self.title.size() * scale;
-        if title_size.x > extent.x || title_size.y > extent.y {
-            return;
-        }
-
-        let top_left = -extent * 0.5;
-        let bottom_right = extent * 0.5;
-        let gap = Self::GAP * scale.y;
-        let indent = Self::INDENT * scale.x;
-        let remaining = extent.y - title_size.y - gap;
-        let footer = self.footer.filter(|galley| {
-            let size = galley.size() * scale;
-            size.x <= extent.x && size.y <= remaining
-        });
-        let body_height = remaining
-            - footer
-                .as_ref()
-                .map_or(0.0, |galley| galley.size().y * scale.y + gap);
-
-        paint_scaled_face_text(
+    fn draw(self, painter: &egui::Painter, palette: Palette, face: &FaceText<'_>) {
+        let top_left = FACE_PADDING * 0.5;
+        let bottom_right = self.size - top_left;
+        let title_size = self.title.size();
+        face.paint_scaled(
             painter,
-            self.title,
+            self.title.galley,
             palette.text,
-            face,
             top_left + title_size * 0.5,
-            scale,
+            self.title.scale,
         );
         if let Some(body) = self.body {
-            let size = body.size() * scale;
-            if size.x + indent <= extent.x && size.y <= body_height {
-                let position = top_left + vec2(indent, title_size.y + gap) + size * 0.5;
-                paint_scaled_face_text(painter, body, palette.text, face, position, scale);
-            }
-        }
-        if let Some(footer) = footer {
-            let position = bottom_right - footer.size() * scale * 0.5;
-            paint_scaled_face_text(
+            let position = top_left + vec2(0.0, title_size.y + Self::GAP) + body.size() * 0.5;
+            face.paint_scaled(
                 painter,
-                footer,
+                body.galley,
                 palette.text_secondary,
-                face,
                 position,
-                scale,
+                body.scale,
+            );
+        }
+        if let Some(footer) = self.footer {
+            let position = bottom_right - footer.size() * 0.5;
+            face.paint_scaled(
+                painter,
+                footer.galley,
+                palette.text_secondary,
+                position,
+                footer.scale,
             );
         }
     }
+}
+
+struct FittedText {
+    galley: Arc<egui::Galley>,
+    scale: f32,
+}
+
+impl FittedText {
+    fn size(&self) -> Vec2 {
+        self.galley.size() * self.scale
+    }
+}
+
+fn fit_subtext(
+    painter: &egui::Painter,
+    text: &str,
+    color: Color32,
+    width: f32,
+    height: f32,
+    align: egui::Align,
+) -> Option<FittedText> {
+    if text.trim().is_empty() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(fit_text(
+        painter,
+        text,
+        color,
+        vec2(width, height),
+        NODE_DETAIL_SIZE,
+        align,
+    ))
+}
+
+fn fit_text(
+    painter: &egui::Painter,
+    text: &str,
+    color: Color32,
+    bounds: Vec2,
+    font_size: f32,
+    align: egui::Align,
+) -> FittedText {
+    // Fit the complete text in face coordinates. The camera only projects this
+    // layout, so orbit and zoom preserve line breaks and relative text size.
+    let fit = |wrap| {
+        let galley = aligned_face_label(painter, text, font_size, color, wrap, usize::MAX, align);
+        let size = galley.size();
+        let scale = (bounds.x / size.x).min(bounds.y / size.y).min(1.0);
+        FittedText { galley, scale }
+    };
+    let mut best = fit(bounds.x);
+    let mut upper = 1.0;
+    // A smaller scale can fit more text on each line. Refine the largest
+    // scale that still fits the width and height together.
+    for _ in 0..6 {
+        if upper - best.scale <= 0.01 {
+            break;
+        }
+        let scale = (best.scale + upper) * 0.5;
+        let alternative = fit(bounds.x / scale);
+        if alternative.scale < scale {
+            upper = scale;
+        }
+        if alternative.scale > best.scale {
+            best = alternative;
+        }
+    }
+    best
 }
 
 fn page_footer(
@@ -1236,14 +1893,23 @@ fn page_footer(
     width: f32,
     height: f32,
 ) -> Option<Arc<egui::Galley>> {
-    if height < 8.5 {
+    const FOOTER_SIZE: f32 = 8.0;
+    if height < FOOTER_SIZE {
         return None;
     }
     let lines = line_count(file);
     let created = file.created.as_deref().unwrap_or("—");
     let updated = file.updated.as_deref().unwrap_or("—");
     let layout = |text: String, rows| {
-        let galley = aligned_face_label(painter, &text, 8.5, color, width, rows, egui::Align::Max);
+        let galley = aligned_face_label(
+            painter,
+            &text,
+            FOOTER_SIZE,
+            color,
+            width,
+            rows,
+            egui::Align::Max,
+        );
         (!galley.elided && galley.rect.width() <= width && galley.rect.height() <= height)
             .then_some(galley)
     };
@@ -1299,51 +1965,204 @@ fn aligned_face_label(
     painter.layout_job(job)
 }
 
-fn paint_face_text(
-    painter: &egui::Painter,
-    galley: Arc<egui::Galley>,
-    color: Color32,
-    face: &LabelPlane,
-    position: Vec2,
-) {
-    paint_scaled_face_text(painter, galley, color, face, position, Vec2::splat(1.0));
-}
-
-fn paint_scaled_face_text(
-    painter: &egui::Painter,
-    mut galley: Arc<egui::Galley>,
-    color: Color32,
-    face: &LabelPlane,
-    position: Vec2,
-    scale: Vec2,
-) {
-    // Preserve the texture atlas coordinates while laying the glyphs on the face.
-    let shift = -galley.rect.center().to_vec2();
-    let galley_mut = Arc::make_mut(&mut galley);
-    galley_mut.mesh_bounds = Rect::NOTHING;
-    for placed in &mut galley_mut.rows {
-        let offset = placed.pos.to_vec2() + shift;
-        placed.pos = Pos2::ZERO;
-        let row = Arc::make_mut(&mut placed.row);
-        row.visuals.mesh_bounds = Rect::NOTHING;
-        for vertex in &mut row.visuals.mesh.vertices {
-            let local = (vertex.pos.to_vec2() + offset) * scale;
-            vertex.pos = (face.across * local.x + face.down * local.y).to_pos2();
-            row.visuals.mesh_bounds.extend_with(vertex.pos);
-        }
-        galley_mut.mesh_bounds = galley_mut.mesh_bounds.union(row.visuals.mesh_bounds);
-    }
-    galley_mut.rect = galley_mut.mesh_bounds;
-    painter.galley(
-        face.center + face.across * position.x + face.down * position.y,
-        galley,
-        color,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_data_tabs_open_details_and_list_overflow() {
+        use crate::code_map::LoadedMap;
+        use crate::inkling::{DataObject, FileSummary};
+        use egui_kittest::{Harness, kittest::Queryable as _};
+
+        let root = std::env::temp_dir().join(format!("camux-data-tabs-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("layout.js"), "const users = new Map();").unwrap();
+        let mut project = Project::scan(&root, false).unwrap();
+        let objects = ["users", "roles", "teams", "groups"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| DataObject {
+                name: name.into(),
+                description: format!("Holds the {name} records."),
+                line: index + 1,
+                evidence: String::new(),
+            })
+            .collect::<Vec<_>>();
+        project.apply_summary(
+            0,
+            Some(FileSummary {
+                brief: "Manages local records".into(),
+                detail: "Stores local records.".into(),
+                services: Some(Vec::new()),
+                data_objects: Some(objects.clone()),
+            }),
+            None,
+        );
+        let map = LoadedMap::new(project);
+        let file = map.scene.bodies[0];
+        let tabs = DataTab::for_file(file, 0, &objects).collect::<Vec<_>>();
+        assert_eq!(
+            tabs.iter().map(|tab| tab.label).collect::<Vec<_>>(),
+            ["users", "roles", "teams", "…"]
+        );
+        assert!(
+            tabs.windows(2)
+                .all(|pair| pair[0].body.center.x + pair[0].body.half.x
+                    < pair[1].body.center.x - pair[1].body.half.x)
+        );
+        assert!(
+            tabs.iter()
+                .all(|tab| tab.body.center.y < file.center.y - file.half.y)
+        );
+
+        let mut harness = Harness::builder()
+            .with_size(vec2(500.0, 600.0))
+            .with_context_setup(crate::fonts::install)
+            .build_ui_state(
+                |ui, map| {
+                    map.ui(ui);
+                },
+                map,
+            );
+        let tap_tab = |harness: &mut Harness<'_, LoadedMap>, label: &str| {
+            let position = harness
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.mesh_bounds.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            harness.event(egui::Event::PointerMoved(position));
+            for pressed in [true, false] {
+                harness.event(egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            harness.run();
+        };
+        let camera = harness.state().scene.camera;
+        tap_tab(&mut harness, "users");
+        harness.get_by_label("Holds the users records.");
+        harness.get_by_label("layout.js:1");
+        assert!(harness.state().scene.camera == camera);
+        harness.get_by_label("Close details").click();
+        harness.run();
+        tap_tab(&mut harness, "…");
+        harness.get_by_label("More data objects");
+        harness.get_by_label("groups").click();
+        harness.run();
+        harness.get_by_label("Holds the groups records.");
+        harness.get_by_label("layout.js:4");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn viewport_search_excludes_hidden_offscreen_and_covered_cards() {
+        let foreground = Body::solid(Point::new(0.0, 0.0, 6.0), 1.0);
+        let hidden = Body::solid(Point::default(), 0.5);
+        let offscreen = Body::solid(Point::new(14.0, 0.0, 0.0), 1.0);
+        let mut scene = Scene::from_bodies(vec![foreground, hidden, offscreen]);
+        scene.camera = Camera {
+            yaw: 0.0,
+            pitch: 0.0,
+            ..Camera::default()
+        };
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 600.0));
+        let center = scene.projection(canvas).project(foreground.center).0;
+        let viewport = Rect::from_center_size(center, vec2(140.0, 140.0));
+        assert_eq!(scene.visible_cards(canvas, viewport, None), [0]);
+        assert!(
+            scene
+                .visible_cards(canvas, viewport, Some(viewport))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn widely_used_external_services_sit_farther_below_the_file_layout() {
+        let root = std::env::temp_dir().join(format!("camux-foundations-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("one.rs"),
+            "let child = Command::new(\"gh\");\nlet db = PgPool::connect(&url);",
+        )
+        .unwrap();
+        std::fs::write(root.join("two.rs"), "let child = Command::new(\"gh\");").unwrap();
+        let view = Project::scan(&root, false).unwrap().overview();
+        let bodies = layout_bodies(&view);
+        let github = view.service_node("github").unwrap();
+        let postgres = view.service_node("postgresql").unwrap();
+        assert_eq!(view.service(github).unwrap().files, 2);
+        assert!(bodies[github].center.y < bodies[postgres].center.y);
+        let lowest_file = bodies[..view.external_node_start]
+            .iter()
+            .map(|body| body.center.y - body.half.y)
+            .fold(0.0_f32, f32::min);
+        assert!(bodies[postgres].center.y + bodies[postgres].half.y < lowest_file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folder_focus_is_local_and_file_focus_follows_direct_imports_in_both_directions() {
+        let root = std::env::temp_dir().join(format!("camux-map-focus-{}", std::process::id()));
+        for folder in ["first", "second"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for (name, source) in [
+            (
+                "first/main.ts",
+                "import './local';\nimport '../second/next';",
+            ),
+            ("first/local.ts", "import '../second/next';"),
+            ("first/spare.ts", "export {};"),
+            ("second/next.ts", "import './indirect';"),
+            ("second/indirect.ts", "export {};"),
+            ("second/caller.ts", "import '../first/main';"),
+        ] {
+            std::fs::write(root.join(name), source).unwrap();
+        }
+        let view = Project::scan(&root, false).unwrap().overview();
+        let node = |name| {
+            view.nodes
+                .iter()
+                .position(|node| node.scope.directory == std::path::Path::new(name))
+                .unwrap()
+        };
+        let edge = |from, to| {
+            view.edges
+                .iter()
+                .position(|edge| (edge.from, edge.to) == (node(from), node(to)))
+                .unwrap()
+        };
+
+        let folder = Focus::new(&view, Some(Selection::Node(node("first")))).unwrap();
+        assert!(folder.nodes[node("first")]);
+        assert!(folder.nodes[node("first/spare.ts")]);
+        assert!(!folder.nodes[node("second/next.ts")]);
+        assert!(folder.edges[edge("first/main.ts", "first/local.ts")]);
+        assert!(!folder.edges[edge("first/main.ts", "second/next.ts")]);
+
+        let file = Focus::new(&view, Some(Selection::Node(node("first/main.ts")))).unwrap();
+        assert!(file.nodes[node("first/main.ts")]);
+        assert!(file.nodes[node("second/next.ts")]);
+        assert!(file.nodes[node("second/caller.ts")]);
+        assert!(!file.nodes[node("first/spare.ts")]);
+        assert!(!file.nodes[node("second/indirect.ts")]);
+        assert!(file.edges[edge("second/caller.ts", "first/main.ts")]);
+        assert!(file.edges[edge("first/main.ts", "second/next.ts")]);
+        assert!(!file.edges[edge("first/local.ts", "second/next.ts")]);
+        assert!(!file.edges[edge("first", "second")]);
+        assert!(Focus::new(&view, None).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_enclosing_folder_leaves_its_children_in_the_same_3d_layout() {
@@ -1363,11 +2182,16 @@ mod tests {
         assert!(nested.bodies[0].enclosure);
         assert_eq!(nested.distance, direct.distance);
         assert_eq!(nested.fit, direct.fit);
+        let enclosure = nested.bodies[0];
         for (a, b) in nested.bodies[src.children.clone()]
             .iter()
             .zip(&direct.bodies)
         {
             assert_eq!(a.center, b.center);
+            let offset = a.center - enclosure.center;
+            assert!(enclosure.half.x - offset.x.abs() - a.half.x >= ENCLOSURE_PADDING.x - 0.001);
+            assert!(enclosure.half.y - offset.y.abs() - a.half.y >= ENCLOSURE_PADDING.y - 0.001);
+            assert!(enclosure.half.z - offset.z.abs() - a.half.z >= ENCLOSURE_PADDING.z - 0.001);
         }
         let y = direct.bodies[0].center.y;
         assert!(
@@ -1380,8 +2204,9 @@ mod tests {
 
     #[test]
     fn file_depth_increases_with_lines_and_stops_at_the_cap() {
-        assert!(file_half_depth(0) < file_half_depth(15));
-        assert!(file_half_depth(15) < file_half_depth(500));
+        assert_eq!(file_half_depth(0), file_half_depth(100));
+        assert!(file_half_depth(100) < file_half_depth(101));
+        assert!(file_half_depth(101) < file_half_depth(500));
         assert!(file_half_depth(500) < file_half_depth(MAX_THICKNESS_LINES));
         assert_eq!(
             file_half_depth(MAX_THICKNESS_LINES),
@@ -1390,20 +2215,101 @@ mod tests {
     }
 
     #[test]
-    fn box_faces_keep_glyph_dimensions_fixed_as_the_box_grows() {
-        let body = Body::solid(Point::new(1.0, 2.0, 3.0), 0.82);
-        let plane = |scale| {
-            let projection = Projection::new(Camera::default(), Pos2::ZERO, scale, 36.0);
-            let shape = BoxShape::new(0, body, &projection);
-            assert!(shape.faces[3].visible());
-            LabelPlane::new([6, 7, 3, 2].map(|i| shape.corners[i])).unwrap()
+    fn file_subtitles_use_the_full_width_and_keep_room_above_the_footer() {
+        let root = std::env::temp_dir().join(format!("camux-card-subtitle-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("worker.rs"), "fn main() {}").unwrap();
+        let mut view = Project::scan(&root, false).unwrap().overview();
+        let node = &mut view.nodes[0];
+        node.scope.name = "background_worker_dispatch_and_state.rs".to_owned();
+        let file = FileCard {
+            lines: Some(12345),
+            created: Some("11-26".to_owned()),
+            updated: Some("11-27".to_owned()),
+            ..Default::default()
         };
-        let normal = plane(24.0);
-        let zoomed = plane(60.0);
-        assert!(zoomed.width > normal.width * 2.0);
-        assert!(zoomed.height > normal.height * 2.0);
-        let glyph_corner = |plane: LabelPlane| plane.across * 7.0 + plane.down * 10.0;
-        assert!((glyph_corner(zoomed) - glyph_corner(normal)).length() < 0.001);
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            let page = FilePageText::layout(
+                ui.painter(),
+                node,
+                &file,
+                Palette::for_ui(ui),
+                vec2(58.0, 61.0),
+                true,
+                Some("Tracks edits"),
+            );
+            let body = page.body.unwrap();
+            let footer = page.footer.unwrap();
+            assert_eq!(body.galley.job.wrap.max_width, page.size.x - FACE_PADDING.x);
+            assert_eq!(body.scale, 1.0);
+            assert!(footer.scale < 1.0);
+            assert!(
+                page.title.size().y + body.size().y + footer.size().y + 2.0 * FilePageText::GAP
+                    <= page.size.y - FACE_PADDING.y
+            );
+        });
+        output.textures_delta.clear();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn full_card_subtext_fits_in_small_spaces_without_elision() {
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            for (title, align) in [
+                ("file_with_a_long_import_resolution_name.ts", egui::Align::Min),
+                ("Primary Customer Identity and Access Database", egui::Align::Center),
+            ] {
+                let bounds = vec2(52.0, 24.0);
+                let text = fit_text(ui.painter(), title, Color32::WHITE, bounds, NODE_TITLE_SIZE, align);
+                assert_eq!(text.galley.text(), title);
+                assert!(!text.galley.elided);
+                assert!(text.size().x <= bounds.x + 0.001 && text.size().y <= bounds.y + 0.001);
+            }
+            for description in [
+                "Reads source files and resolves imports between local code modules",
+                "Reads source files and resolves imports between local code modules, preserving the source references and recording the full dependency graph.",
+            ] {
+                let text = fit_subtext(ui.painter(), description, Color32::WHITE, 46.0, 15.0, egui::Align::Min).unwrap();
+                assert_eq!(text.galley.text(), description);
+                assert!(!text.galley.elided);
+                assert!(text.scale > 0.0);
+                assert!(text.size().x <= 46.001);
+                assert!(text.size().y <= 15.001);
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn face_text_scales_with_its_box_and_stays_inside_the_front() {
+        let body = Body::solid(Point::new(1.0, 2.0, 3.0), 0.82);
+        let camera = Camera {
+            yaw: -0.9,
+            pitch: 0.50,
+            ..Camera::default()
+        };
+        let projection = Projection::new(camera, Pos2::ZERO, 24.0, 36.0);
+        let zoomed_projection = Projection::new(camera, Pos2::new(10.0, 40.0), 60.0, 36.0);
+        let corners = body.corners();
+        let page_size = vec2(90.0, 110.0);
+        let front = FaceText::new(FILE_FRONT.map(|id| corners[id]), page_size, &projection);
+        let zoomed = FaceText::new(
+            FILE_FRONT.map(|id| corners[id]),
+            page_size,
+            &zoomed_projection,
+        );
+        for (a, b) in [
+            (vec2(5.0, 5.0), vec2(15.0, 5.0)),
+            (vec2(80.0, 90.0), vec2(80.0, 100.0)),
+        ] {
+            let before = front.project(a).distance(front.project(b));
+            let after = zoomed.project(a).distance(zoomed.project(b));
+            assert!((after / before - 2.5).abs() < 0.001);
+            let shape = BoxShape::new(0, body, &zoomed_projection);
+            assert!(shape.faces[3].visible());
+            assert!(shape.depth_at(zoomed.project(a)).is_some());
+            assert!(shape.depth_at(zoomed.project(b)).is_some());
+        }
     }
 
     #[test]

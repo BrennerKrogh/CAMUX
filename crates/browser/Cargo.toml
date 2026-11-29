@@ -1,0 +1,14 @@
+[package]
+name = "camux-browser"
+version = "0.1.0"
+edition = "2024"
+description = "The camux browser menu: a WKWebView (through wry) with an egui address bar."
+
+[dependencies]
+egui = "0.37"
+wry = "0.58"
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
+objc2-app-kit = { version = "0.3", features = ["block2", "NSApplication", "NSAppearance", "NSColor", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-web-kit = { version = "0.3", features = ["objc2-app-kit", "WKWebView"] }

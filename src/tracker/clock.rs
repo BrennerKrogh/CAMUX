@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::format::local_calendar as local;
+use crate::format::{local_calendar as local, twelve_hour};
 
 pub const DAY: i64 = 24 * 60 * 60;
 
@@ -60,10 +60,17 @@ pub fn hour(at: i64) -> usize {
     local(at).tm_hour.clamp(0, 23) as usize
 }
 
-/// `14:05`.
+/// `2:05 pm`.
 pub fn clock_time(at: i64) -> String {
     let tm = local(at);
-    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    let (hour, half) = twelve_hour(tm.tm_hour.clamp(0, 23) as usize);
+    format!("{hour}:{:02} {half}", tm.tm_min)
+}
+
+/// An hour of the day, 0 to 23, as `12 am`, `9 am`, `2 pm`.
+pub fn hour_label(hour: usize) -> String {
+    let (hour, half) = twelve_hour(hour);
+    format!("{hour} {half}")
 }
 
 /// `3 h 12 m`, `45 m`, `<1 m`.
@@ -83,6 +90,29 @@ pub fn parse_iso(text: &str) -> Option<i64> {
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
     Some(days_from_civil(year, month, day) * DAY + hour * 3600 + minute * 60 + second)
+}
+
+/// `at` as a UTC timestamp like `2026-11-26T22:46:11Z`.
+pub fn iso_utc(at: i64) -> String {
+    let days = at.div_euclid(DAY);
+    let seconds = at.rem_euclid(DAY);
+    // Inverse of `days_from_civil`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3600,
+        seconds % 3600 / 60,
+        seconds % 60
+    )
 }
 
 /// Days from 1970-01-01 to the given date in the proleptic Gregorian calendar.

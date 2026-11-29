@@ -19,7 +19,7 @@ const MAX_EDITABLE: u64 = 2 * 1024 * 1024;
 const MAX_SIZE: u64 = 16 * 1024 * 1024;
 /// How often open files are checked for changes on disk.
 const DISK_CHECK: Duration = Duration::from_secs(2);
-const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+pub(crate) const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 
 struct Document {
     path: PathBuf,
@@ -306,7 +306,8 @@ impl Editor {
         }
         ui.ctx().request_repaint_after(DISK_CHECK);
 
-        if ui.input_mut(|input| input.consume_shortcut(&SAVE))
+        if ui.is_enabled()
+            && ui.input_mut(|input| input.consume_shortcut(&SAVE))
             && let Some(document) = self.documents.get_mut(self.active)
             && !document.read_only
         {

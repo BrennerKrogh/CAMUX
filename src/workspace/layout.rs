@@ -82,6 +82,52 @@ impl Node {
         }
     }
 
+    /// Replaces leaf `target` with a split holding `target` and `new`, with
+    /// `new` first (left or above) if `before`, and each taking half.
+    /// Returns false if `target` is not in the tree.
+    pub fn insert_beside(
+        &mut self,
+        target: PaneId,
+        new: PaneId,
+        split: SplitId,
+        direction: Direction,
+        before: bool,
+    ) -> bool {
+        match self {
+            Node::Pane(id) if *id == target => {
+                let (first, second) = if before { (new, target) } else { (target, new) };
+                *self = Node::Split {
+                    id: split,
+                    direction,
+                    ratio: 0.5,
+                    first: Box::new(Node::Pane(first)),
+                    second: Box::new(Node::Pane(second)),
+                };
+                true
+            }
+            Node::Pane(_) => false,
+            Node::Split { first, second, .. } => {
+                first.insert_beside(target, new, split, direction, before)
+                    || second.insert_beside(target, new, split, direction, before)
+            }
+        }
+    }
+
+    /// Puts leaf `new` where leaf `old` is. Returns false if `old` is not in
+    /// the tree.
+    pub fn replace(&mut self, old: PaneId, new: PaneId) -> bool {
+        match self {
+            Node::Pane(id) if *id == old => {
+                *id = new;
+                true
+            }
+            Node::Pane(_) => false,
+            Node::Split { first, second, .. } => {
+                first.replace(old, new) || second.replace(old, new)
+            }
+        }
+    }
+
     /// The tree without pane `target`; its sibling takes over the space.
     /// `None` if `target` was the only pane.
     pub fn without(self, target: PaneId) -> Option<Node> {
@@ -194,22 +240,55 @@ impl Node {
 
     /// Lays the tree out in `area`, leaving `gap` between the children of
     /// each split for its divider.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn arrange(&self, area: Rect, gap: f32) -> (Vec<(PaneId, Rect)>, Vec<Divider>) {
+        self.arrange_shown(area, gap, &|_| true)
+    }
+
+    /// As [`Self::arrange`], leaving out the leaves `shown` rejects. Whatever
+    /// sits beside a leaf that is left out takes its space, and the leaf
+    /// keeps its place in the tree for when it shows again.
+    pub fn arrange_shown(
+        &self,
+        area: Rect,
+        gap: f32,
+        shown: &dyn Fn(PaneId) -> bool,
+    ) -> (Vec<(PaneId, Rect)>, Vec<Divider>) {
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
-        self.arrange_into(area, gap, &mut panes, &mut dividers);
+        self.arrange_into(area, gap, shown, &mut panes, &mut dividers);
         (panes, dividers)
+    }
+
+    /// Whether any leaf under this node is showing.
+    fn shows(&self, shown: &dyn Fn(PaneId) -> bool) -> bool {
+        match self {
+            Node::Pane(id) => shown(*id),
+            Node::Split { first, second, .. } => first.shows(shown) || second.shows(shown),
+        }
     }
 
     fn arrange_into(
         &self,
         area: Rect,
         gap: f32,
+        shown: &dyn Fn(PaneId) -> bool,
         panes: &mut Vec<(PaneId, Rect)>,
         dividers: &mut Vec<Divider>,
     ) {
         match self {
-            Node::Pane(id) => panes.push((*id, area)),
+            Node::Pane(id) => {
+                if shown(*id) {
+                    panes.push((*id, area));
+                }
+            }
+            Node::Split { first, second, .. }
+                if !(first.shows(shown) && second.shows(shown)) =>
+            {
+                // One side has nothing to show: the other takes it all.
+                first.arrange_into(area, gap, shown, panes, dividers);
+                second.arrange_into(area, gap, shown, panes, dividers);
+            }
             Node::Split {
                 id,
                 direction,
@@ -241,8 +320,8 @@ impl Node {
                     rect: divider,
                     area,
                 });
-                first.arrange_into(first_area, gap, panes, dividers);
-                second.arrange_into(second_area, gap, panes, dividers);
+                first.arrange_into(first_area, gap, shown, panes, dividers);
+                second.arrange_into(second_area, gap, shown, panes, dividers);
             }
         }
     }

@@ -1,43 +1,57 @@
 //! Local codebase dependencies drawn as an orbitable map.
 
+mod changes;
+mod chat;
+mod data_objects;
+mod external;
 mod imports;
 mod layout;
+mod links;
 mod project;
 mod scene;
+mod summaries;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Align, Layout, Pos2, Rect, RichText, vec2};
 
+use crate::inkling::Inkling;
 use crate::theme::Palette;
 use crate::workspace::Workspace;
 
-use project::{Edge, Kind, Node, Project, View, quantity};
-use scene::Scene;
+use changes::Changes;
+use chat::Chat;
+use links::{Links, Note};
+use project::{ChangedFiles, Kind, Node, Project, Reference, View, quantity};
+use scene::{Interaction, Scene};
+use summaries::Summaries;
 
 #[derive(Default)]
 pub struct CodeMap {
+    inkling: Option<Inkling>,
     path: String,
     current: Option<LoadedMap>,
     scan: Option<Receiver<Result<LoadedMap, String>>>,
     error: Option<String>,
-    /// The session folder the map was last pointed at, and whose it was.
-    shown: Option<PathBuf>,
-    shown_pane: Option<u32>,
-    /// The user picked what to show, so the map stops following the
-    /// sessions until told to again.
-    manual: bool,
+    changes: Changes,
+    session_root: Option<PathBuf>,
 }
 
 struct LoadedMap {
     project: Project,
+    summaries: Option<Summaries>,
+    /// The model's descriptions of the connections in the current view.
+    links: Option<Links>,
+    chat: Chat,
     views: Vec<View>,
     scene: Scene,
     selected: Option<Selection>,
     selected_import: usize,
     details_on_top: bool,
     source: Option<Result<String, String>>,
+    change_paths: Vec<PathBuf>,
+    changed_files: ChangedFiles,
     /// A file the user asked to edit, waiting to be handed to the editor.
     edit: Option<PathBuf>,
 }
@@ -46,6 +60,17 @@ struct LoadedMap {
 enum Selection {
     Node(usize),
     Edge(usize),
+    /// A file's data object, or its overflow tab when the index is absent.
+    DataObject(usize, Option<usize>),
+}
+
+impl Selection {
+    fn node(self) -> Option<usize> {
+        match self {
+            Self::Node(id) | Self::DataObject(id, _) => Some(id),
+            Self::Edge(_) => None,
+        }
+    }
 }
 
 impl LoadedMap {
@@ -53,13 +78,25 @@ impl LoadedMap {
         let overview = project.overview();
         Self {
             project,
+            summaries: None,
+            links: None,
+            chat: Chat::default(),
             scene: Scene::new(&overview),
             views: vec![overview],
             selected: None,
             selected_import: 0,
             details_on_top: false,
             source: None,
+            change_paths: Vec::new(),
+            changed_files: ChangedFiles::default(),
             edit: None,
+        }
+    }
+
+    fn set_changes(&mut self, paths: Vec<PathBuf>) {
+        if paths != self.change_paths {
+            self.changed_files = self.project.match_changed_paths(&paths);
+            self.change_paths = paths;
         }
     }
 
@@ -70,6 +107,16 @@ impl LoadedMap {
         self.selected = selection;
         self.selected_import = 0;
         self.load_source();
+        if let Some(links) = &mut self.links {
+            let view = self.views.last().unwrap();
+            match selection {
+                Some(Selection::Edge(id)) => links.select(&self.project, view, id),
+                Some(Selection::Node(id)) if view.service(id).is_some() => {
+                    links.select_service(&self.project, view, id);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn load_source(&mut self) {
@@ -79,15 +126,38 @@ impl LoadedMap {
                 Kind::File(file) => Some(file),
                 _ => None,
             },
-            Some(Selection::Edge(id)) => Some(view.edges[id].imports[self.selected_import].source),
-            None => None,
+            Some(Selection::Edge(id)) => {
+                Some(view.edges[id].references[self.selected_import].source)
+            }
+            Some(Selection::DataObject(_, _)) | None => None,
         };
         self.source = file.map(|id| self.project.source(id).map_err(|error| error.to_string()));
     }
 
     fn begin_view(&mut self) {
         self.select(None);
+        self.chat.clear();
         self.scene = Scene::new(self.views.last().unwrap());
+        self.prioritize_summaries();
+        if let Some(links) = &mut self.links {
+            links.begin_view(&self.project, self.views.last().unwrap());
+        }
+    }
+
+    fn prioritize_summaries(&self) {
+        if let Some(summaries) = &self.summaries {
+            let files =
+                self.views
+                    .last()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .filter_map(|node| match node.kind {
+                        Kind::File(id) => Some(id),
+                        _ => None,
+                    });
+            summaries.prioritize(files.collect());
+        }
     }
 
     /// Enters a folder or asks for a file to be opened in the editor.
@@ -97,6 +167,9 @@ impl LoadedMap {
         let node = &view.nodes[id];
         if let Kind::File(file) = node.kind {
             self.edit = Some(self.project.root.join(self.project.file_path(file)));
+            return false;
+        }
+        if matches!(node.kind, Kind::External(_)) {
             return false;
         }
         let scope = node.scope.clone();
@@ -129,17 +202,11 @@ impl LoadedMap {
                     scan_parent = parent;
                 }
             }
-            if ui
-                .selectable_label(self.views.len() == 1, "Overview")
-                .clicked()
-                && self.views.len() > 1
-            {
-                self.views.truncate(1);
-                self.begin_view();
-            }
             let mut navigate = None;
             for (index, view) in self.views.iter().enumerate().skip(1) {
-                ui.label(RichText::new("/").color(palette.text_secondary));
+                if index > 1 {
+                    ui.label(RichText::new("/").color(palette.text_secondary));
+                }
                 if ui
                     .selectable_label(index + 1 == self.views.len(), &view.scope.name)
                     .clicked()
@@ -169,28 +236,49 @@ impl LoadedMap {
                     self.begin_view();
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Reset view").clicked() {
-                    self.scene.reset();
-                }
-                ui.label(
-                    RichText::new("Double-click a folder to enter it, a file to edit it")
-                        .color(palette.text_secondary),
-                );
-            });
         });
         ui.separator();
         scan_parent
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui) {
+    /// Returns whether a click on the canvas cleared the current focus.
+    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut services_changed = false;
+        let mut touched = Vec::new();
+        if let Some(summaries) = &self.summaries {
+            for (id, summary, detected) in summaries.take_updates() {
+                touched.push(id);
+                services_changed |= self.project.apply_summary(id, summary, detected);
+            }
+        }
+        if let Some(Selection::DataObject(id, _)) = self.selected
+            && let Kind::File(file) = self.views.last().unwrap().nodes[id].kind
+            && touched.contains(&file)
+        {
+            self.select(None);
+        }
+        // An edit may have added or removed an import.
+        if !touched.is_empty() && self.project.refresh_imports(&touched) {
+            self.rebuild_connections();
+        }
+        if let Some(links) = &mut self.links {
+            // A changed file may have changed what its connections do.
+            if !touched.is_empty() {
+                links.files_changed(&self.project, self.views.last().unwrap(), &touched);
+            }
+            links.take_updates();
+        }
+        if services_changed {
+            self.refresh_services();
+        }
         let view = self.views.last().unwrap();
         if view.nodes.is_empty() {
             ui.label("No supported source files were found in this folder.");
-            return;
+            return false;
         }
         let mut select = None;
         let mut open = None;
+        let mut service_choice = None;
         ui.horizontal_wrapped(|ui| {
             for (id, node) in view.nodes[..view.group_count].iter().enumerate() {
                 let selection = Selection::Node(id);
@@ -209,13 +297,9 @@ impl LoadedMap {
                     egui::ScrollArea::vertical()
                         .max_height(300.0)
                         .show(ui, |ui| {
-                            for (id, edge) in view.edges.iter().enumerate() {
-                                let caption = format!(
-                                    "{} → {} · {}",
-                                    view.node_label(edge.from),
-                                    view.node_label(edge.to),
-                                    quantity(edge.count(), "import", "imports"),
-                                );
+                            for id in 0..view.edges.len() {
+                                let caption =
+                                    format!("{} · {}", view.edge_caption(id), view.edge_count(id),);
                                 if ui.button(caption).clicked() {
                                     select = Some(Selection::Edge(id));
                                     ui.close();
@@ -224,34 +308,139 @@ impl LoadedMap {
                         });
                 });
             }
+            if !view.services.is_empty() {
+                ui.menu_button("External services", |ui| {
+                    let height = ui.spacing().interact_size.y;
+                    egui::ScrollArea::vertical().max_height(300.0).show_rows(
+                        ui,
+                        height,
+                        view.services.len(),
+                        |ui, range| {
+                            for service in &view.services[range] {
+                                let caption = format!(
+                                    "{} · {}",
+                                    service.name,
+                                    quantity(service.files, "file", "files")
+                                );
+                                if ui
+                                    .button(caption)
+                                    .on_hover_text(external::label(service.kind))
+                                    .clicked()
+                                {
+                                    service_choice = Some(service.key.clone());
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                });
+            }
         });
 
-        let (_, rect) = ui.allocate_space(ui.available_size());
+        if let Some(key) = service_choice {
+            if self.views.last().unwrap().service_node(&key).is_none() {
+                self.select(None);
+                self.views.last_mut().unwrap().pinned_service = Some(key.clone());
+                self.refresh_services();
+            }
+            select = self
+                .views
+                .last()
+                .unwrap()
+                .service_node(&key)
+                .map(Selection::Node);
+        }
+        let view = self.views.last().unwrap();
+        let (_, available) = ui.allocate_space(ui.available_size());
+        let chat_top = available.bottom() - self.chat.height(available.height().max(0.0));
+        let rect = Rect::from_min_max(available.min, egui::pos2(available.right(), chat_top));
+        let chat_rect = Rect::from_min_max(egui::pos2(available.left(), chat_top), available.max);
         let cover = self
             .selected
             .map(|_| details_rect(rect, self.details_on_top));
-        let clicked = self.scene.show(ui, view, self.selected, rect, cover);
-        if let Some(hit) = clicked {
-            if hit.open
-                && self.selected == Some(hit.selection)
-                && let Selection::Node(id) = hit.selection
+        let mut chat_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("code_map_chat")
+                .max_rect(chat_rect),
+        );
+        chat_ui.set_clip_rect(ui.clip_rect().intersect(chat_rect));
+        match self.chat.ui(&mut chat_ui, view) {
+            Some(chat::Command::Search(question)) => {
+                let cards = self
+                    .scene
+                    .visible_cards(rect, rect.intersect(ui.clip_rect()), cover);
+                self.chat.start(ui, &self.project, view, &cards, question);
+                ui.ctx().request_repaint();
+            }
+            Some(chat::Command::Select(id)) => select = Some(Selection::Node(id)),
+            None => {}
+        }
+        let highlights = self.chat.highlights(view);
+
+        // Worked out from the fields directly: the scene is borrowed below.
+        let service_note = match (self.selected, &self.links) {
+            (Some(Selection::Node(id)), Some(links)) => view
+                .service(id)
+                .and_then(|service| links.service_note(&service.key)),
+            _ => None,
+        };
+        let clicked = self.scene.show(
+            ui,
+            &self.project,
+            view,
+            self.selected,
+            &self.changed_files,
+            highlights.as_deref(),
+            self.links.as_ref().map_or(&[], Links::notes),
+            service_note,
+            rect,
+            cover,
+        );
+        let mut focus_pointer = None;
+        if let Some(Interaction::Select {
+            selection,
+            open: enter,
+            pointer,
+        }) = clicked
+        {
+            if enter
+                && self.selected == Some(selection)
+                && let Selection::Node(id) = selection
             {
                 open = Some(id);
             } else {
-                select = Some(hit.selection);
-                self.details_on_top = hit.pointer.y >= rect.center().y;
+                select = Some(selection);
+                focus_pointer = Some(pointer);
+                self.details_on_top = pointer.y >= rect.center().y;
             }
+        } else if matches!(clicked, Some(Interaction::Deselect)) {
+            self.select(None);
+            self.chat.clear();
+            self.set_changes(Vec::new());
+            ui.ctx().request_repaint();
+            return true;
         } else if select.is_some() {
             self.details_on_top = false;
         }
         if let Some(id) = open {
             if self.open_node(id) {
                 ui.ctx().request_repaint();
-                return;
+                return false;
             }
             select = Some(Selection::Node(id));
         }
         if let Some(selection) = select {
+            if let Selection::Node(id) = selection
+                && !self.views.last().unwrap().nodes[id].children.is_empty()
+            {
+                self.scene.focus_folder(
+                    id,
+                    rect,
+                    details_rect(rect, self.details_on_top),
+                    ui.input(|input| input.time),
+                    focus_pointer,
+                );
+            }
             self.select(Some(selection));
             ui.ctx().request_repaint();
         }
@@ -263,6 +452,87 @@ impl LoadedMap {
         {
             self.details(ui, rect, selection);
         }
+        false
+    }
+
+    /// Redraws the connections after the imports changed. The files and
+    /// folders are the same, so the layout and the camera stay as they are.
+    fn rebuild_connections(&mut self) {
+        // Connections are numbered afresh; a selected one may not be the same.
+        if matches!(self.selected, Some(Selection::Edge(_))) {
+            self.select(None);
+        }
+        for view in &mut self.views {
+            let pinned = view.pinned_service.take();
+            let mut fresh = self.project.view_page(view.scope.clone(), view.page);
+            if fresh.nodes.len() != view.nodes.len() {
+                // Not the same boxes after all; leave this view alone.
+                view.pinned_service = pinned;
+                continue;
+            }
+            fresh.pinned_service = pinned;
+            self.project.attach_services(&mut fresh);
+            *view = fresh;
+        }
+        self.scene.refresh_services(self.views.last().unwrap());
+        if let Some(links) = &mut self.links {
+            links.begin_view(&self.project, self.views.last().unwrap());
+        }
+    }
+
+    fn refresh_services(&mut self) {
+        let view = self.views.last().unwrap();
+        let service_selection = match self.selected {
+            Some(Selection::Node(id)) => {
+                view.service(id).map(|service| (service.key.clone(), None))
+            }
+            Some(Selection::Edge(id)) if id >= view.external_edge_start => {
+                let edge = &view.edges[id];
+                view.service(edge.to).map(|service| {
+                    (
+                        service.key.clone(),
+                        Some((edge.from, edge.references[self.selected_import])),
+                    )
+                })
+            }
+            _ => None,
+        };
+        if let Some((key, _)) = &service_selection {
+            self.views.last_mut().unwrap().pinned_service = Some(key.clone());
+        }
+        for view in &mut self.views {
+            self.project.attach_services(view);
+        }
+        let view = self.views.last().unwrap();
+        self.scene.refresh_services(view);
+        // The services and their connections have been renumbered.
+        if let Some(links) = &mut self.links {
+            links.sync_services(&self.project, view);
+        }
+        if let Some((key, source)) = service_selection {
+            self.selected = None;
+            self.selected_import = 0;
+            if let Some(node) = view.service_node(&key) {
+                if let Some((from, reference)) = source {
+                    if let Some((id, edge)) = view
+                        .edges
+                        .iter()
+                        .enumerate()
+                        .find(|(_, edge)| edge.from == from && edge.to == node)
+                    {
+                        self.selected = Some(Selection::Edge(id));
+                        self.selected_import = edge
+                            .references
+                            .iter()
+                            .position(|&entry: &Reference| entry == reference)
+                            .unwrap_or(0);
+                    }
+                } else {
+                    self.selected = Some(Selection::Node(node));
+                }
+            }
+            self.load_source();
+        }
     }
 
     fn details(&mut self, ui: &egui::Ui, viewer: Rect, selection: Selection) {
@@ -271,6 +541,7 @@ impl LoadedMap {
         let mut close = false;
         let mut import_choice = None;
         let mut edit = None;
+        let mut object_choice = None;
         egui::Area::new(egui::Id::unique("code_map_details"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
@@ -287,10 +558,16 @@ impl LoadedMap {
                     ui.set_max_size(size);
                     ui.horizontal(|ui| {
                         ui.strong(match selection {
+                            Selection::Edge(id) if id >= view.external_edge_start => {
+                                "Service references"
+                            }
                             Selection::Edge(_) => "File-to-file imports",
+                            Selection::DataObject(_, Some(_)) => "Data object",
+                            Selection::DataObject(_, None) => "More data objects",
                             Selection::Node(id) => match view.nodes[id].kind {
                                 Kind::File(_) => "Source file",
                                 Kind::Folder => "Folder",
+                                Kind::External(_) => "External service",
                             },
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -299,11 +576,40 @@ impl LoadedMap {
                     });
                     ui.separator();
                     match selection {
+                        Selection::Node(id) if view.service(id).is_some() => {
+                            self.service_details(ui, view, id)
+                        }
                         Selection::Node(id) => {
                             self.node_details(ui, &view.nodes[id], &mut edit);
                         }
-                        Selection::Edge(id) => {
-                            import_choice = self.import_details(ui, view, &view.edges[id])
+                        Selection::Edge(id) => import_choice = self.import_details(ui, view, id),
+                        Selection::DataObject(id, index) => {
+                            let node = &view.nodes[id];
+                            let objects = self.project.data_objects(node);
+                            egui::ScrollArea::vertical()
+                                .max_height(ui.available_height())
+                                .show(ui, |ui| {
+                                    if let Some(index) = index {
+                                        if let Some(object) = objects.get(index) {
+                                            ui.strong(&object.name);
+                                            ui.label(&object.description);
+                                            ui.weak(format!("{}:{}", node.scope.name, object.line));
+                                        }
+                                    } else {
+                                        for (index, object) in objects
+                                            .iter()
+                                            .enumerate()
+                                            .skip(data_objects::VISIBLE_TABS)
+                                        {
+                                            if ui.link(&object.name).clicked() {
+                                                object_choice =
+                                                    Some(Selection::DataObject(id, Some(index)));
+                                            }
+                                            ui.label(&object.description);
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+                                });
                         }
                     }
                 });
@@ -314,12 +620,57 @@ impl LoadedMap {
         }
         if close {
             self.select(None);
+            ui.ctx().request_repaint();
+        } else if let Some(selection) = object_choice {
+            self.select(Some(selection));
+            ui.ctx().request_repaint();
         } else if let Some(index) = import_choice
             && self.selected_import != index
         {
             self.selected_import = index;
             self.load_source();
         }
+    }
+
+    /// What the selected outside service is used for, if one is selected
+    /// and the model has been asked.
+    fn service_note(&self, view: &View) -> Option<&Note> {
+        let Some(Selection::Node(id)) = self.selected else {
+            return None;
+        };
+        self.links.as_ref()?.service_note(&view.service(id)?.key)
+    }
+
+    fn service_details(&self, ui: &mut egui::Ui, view: &View, id: usize) {
+        let service = view.service(id).unwrap();
+        ui.heading(&service.name);
+        if let Some(Note::Ready(text, _)) = self.service_note(view) {
+            ui.label(text);
+        }
+        ui.label(format!(
+            "{} · {}",
+            external::label(service.kind),
+            quantity(service.files, "connected file", "connected files")
+        ));
+        ui.separator();
+        let mut references: Vec<_> = view.edges[view.external_edge_start..]
+            .iter()
+            .filter(|edge| edge.to == id)
+            .flat_map(|edge| &edge.references)
+            .copied()
+            .collect();
+        references.sort_unstable();
+        let row_height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical()
+            .id_salt(("service_files", &service.key))
+            .show_rows(ui, row_height, references.len(), |ui, range| {
+                for reference in &references[range] {
+                    let path = self.project.file_path(reference.source).display();
+                    let text = format!("{path}:{}", reference.line);
+                    ui.add(egui::Label::new(RichText::new(&text).monospace()).truncate())
+                        .on_hover_text(text);
+                }
+            });
     }
 
     fn node_details(&self, ui: &mut egui::Ui, node: &Node, edit: &mut Option<PathBuf>) {
@@ -343,7 +694,9 @@ impl LoadedMap {
             )
             .truncate(),
         );
-        if !node.summary.is_empty() {
+        if let Some(summary) = self.project.file_summary(node) {
+            ui.label(&summary.detail);
+        } else if !node.summary.is_empty() {
             ui.label(&node.summary);
         }
         ui.label(&node.fallback);
@@ -393,15 +746,24 @@ impl LoadedMap {
         }
     }
 
-    fn import_details(&self, ui: &mut egui::Ui, view: &View, edge: &Edge) -> Option<usize> {
-        let caption = format!(
-            "{} → {}",
-            view.node_label(edge.from),
-            view.node_label(edge.to)
-        );
+    fn import_details(&self, ui: &mut egui::Ui, view: &View, id: usize) -> Option<usize> {
+        let edge = &view.edges[id];
+        let caption = view.edge_caption(id);
         ui.add(egui::Label::new(RichText::new(&caption).heading()).truncate())
             .on_hover_text(caption);
-        let import = edge.imports[self.selected_import];
+        if let Some(Note::Ready(text, importance)) =
+            self.links.as_ref().and_then(|links| links.notes().get(id))
+        {
+            ui.label(text);
+            if let Some(level) = importance {
+                ui.label(
+                    RichText::new(format!("Importance {level} of 4"))
+                        .small()
+                        .color(Palette::for_ui(ui).text_secondary),
+                );
+            }
+        }
+        let import = edge.references[self.selected_import];
         if let Some(Ok(contents)) = &self.source
             && let Some(line) = import
                 .line
@@ -428,10 +790,9 @@ impl LoadedMap {
             ))
             .show_rows(ui, row_height, edge.count(), |ui, range| {
                 for index in range {
-                    let entry = edge.imports[index];
-                    let source = self.project.file_path(entry.source).display();
-                    let target = self.project.file_path(entry.target).display();
-                    let text = format!("{source}:{} → {target}", entry.line);
+                    let text = self
+                        .project
+                        .reference_label(edge.references[index], &view.nodes[edge.to].scope.name);
                     if ui
                         .add(
                             egui::Button::selectable(
@@ -485,6 +846,13 @@ fn source_preview(ui: &mut egui::Ui, path: &Path, contents: &str) {
 }
 
 impl CodeMap {
+    pub fn new(inkling: Option<Inkling>) -> Self {
+        Self {
+            inkling,
+            ..Self::default()
+        }
+    }
+
     /// A file the user double-clicked or chose to edit, once.
     pub fn take_edit_request(&mut self) -> Option<PathBuf> {
         self.current.as_mut()?.edit.take()
@@ -511,9 +879,8 @@ impl CodeMap {
     }
 
     fn browse_folder(&mut self, ctx: &egui::Context, folder: PathBuf) {
-        self.manual = true;
-        self.shown = None;
-        self.shown_pane = None;
+        self.changes.clear();
+        self.session_root = None;
         self.path = folder.display().to_string();
         self.start_scan(ctx, folder, false);
     }
@@ -530,70 +897,6 @@ impl CodeMap {
         });
     }
 
-    /// One button per session, named for what the session is doing, and a
-    /// switch for following whichever session moved most recently. Picking a
-    /// session shows the folder it last worked in.
-    fn session_selector(&mut self, ui: &mut egui::Ui, workspace: &Workspace) {
-        let (areas, active) = workspace.work_areas();
-        // A session sitting in the home folder has no project to map.
-        let home = std::env::home_dir();
-        let areas: Vec<_> = areas
-            .into_iter()
-            .filter(|area| Some(area.folder.as_path()) != home.as_deref())
-            .collect();
-        if areas.is_empty() {
-            return;
-        }
-
-        let mut chosen = None;
-        ui.horizontal_wrapped(|ui| {
-            let follow = ui
-                .selectable_label(!self.manual, "Follow latest")
-                .on_hover_text("Show the folder most recently worked on in any session");
-            if follow.clicked() {
-                self.manual = false;
-            }
-            for area in &areas {
-                let selected = self.shown_pane == Some(area.pane)
-                    && self.shown.as_deref() == Some(area.folder.as_path());
-                // What the session is doing says which is which; the folder
-                // alone does not when several share a project.
-                let name = area.topic.clone().unwrap_or_else(|| area.header());
-                let button = ui
-                    .selectable_label(selected, name)
-                    .on_hover_text(area.header());
-                if button.clicked() {
-                    self.manual = true;
-                    chosen = Some((area.pane, area.folder.clone()));
-                }
-            }
-        });
-
-        if !self.manual && self.scan.is_none() {
-            // The most recent move; between equals, the active session's.
-            let latest = areas
-                .iter()
-                .max_by_key(|area| (area.since, area.pane == active));
-            if let Some(latest) = latest {
-                if self.shown.as_ref() != Some(&latest.folder) {
-                    chosen = Some((latest.pane, latest.folder.clone()));
-                } else {
-                    // Same folder, possibly reached by a different session.
-                    self.shown_pane = Some(latest.pane);
-                }
-            }
-        }
-        if let Some((pane, folder)) = chosen {
-            let already_shown = self.shown.as_ref() == Some(&folder);
-            self.shown_pane = Some(pane);
-            if !already_shown {
-                self.path = folder.display().to_string();
-                self.shown = Some(folder.clone());
-                self.start_scan(ui.ctx(), folder, false);
-            }
-        }
-    }
-
     pub fn ui(&mut self, ui: &mut egui::Ui, workspace: &Workspace) {
         if let Some(scan) = &self.scan {
             let result = match scan.try_recv() {
@@ -606,7 +909,15 @@ impl CodeMap {
             if let Some(result) = result {
                 self.scan = None;
                 match result {
-                    Ok(map) => {
+                    Ok(mut map) => {
+                        if let Some(inkling) = &self.inkling {
+                            map.chat.model = Some(inkling.clone());
+                            map.summaries = Some(Summaries::watch(&map.project, inkling, ui.ctx()));
+                            map.prioritize_summaries();
+                            let mut links = Links::start(&map.project, inkling, ui.ctx());
+                            links.begin_view(&map.project, map.views.last().unwrap());
+                            map.links = Some(links);
+                        }
                         self.path = map.project.root.display().to_string();
                         self.current = Some(map);
                     }
@@ -615,12 +926,28 @@ impl CodeMap {
             }
         }
 
-        self.session_selector(ui, workspace);
-
         let palette = Palette::for_ui(ui);
         let mut scan = false;
         let mut use_pane = false;
         ui.heading("Code Map");
+        let root = self.current.as_ref().map(|map| map.project.root.as_path());
+        let file_changes = self.changes.ui(ui, workspace, root);
+        let new_root = file_changes
+            .as_ref()
+            .and_then(|changes| changes.session_root.as_ref());
+        if self.scan.is_none() && new_root != self.session_root.as_ref() {
+            self.session_root = new_root.cloned();
+            if let Some(folder) = new_root
+                && root.is_none_or(|root| !folder.starts_with(root))
+            {
+                self.path = folder.display().to_string();
+                self.start_scan(ui.ctx(), folder.clone(), true);
+            }
+        }
+        if let Some(map) = &mut self.current {
+            map.set_changes(file_changes.map_or_else(Vec::new, |changes| changes.paths));
+        }
+
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(self.scan.is_none(), |ui| {
                 let field = ui.add(
@@ -636,8 +963,8 @@ impl CodeMap {
             });
         });
         if use_pane {
-            self.manual = true;
-            self.shown = None;
+            self.changes.clear();
+            self.session_root = None;
             self.use_active_pane(ui.ctx(), workspace);
         } else if scan && !self.path.trim().is_empty() {
             let value = self.path.trim();
@@ -666,7 +993,10 @@ impl CodeMap {
         ui.separator();
         if let Some(map) = &mut self.current {
             let parent = map.navigation(ui, self.scan.is_some());
-            map.ui(ui);
+            if map.ui(ui) {
+                self.changes.clear();
+                self.session_root = None;
+            }
             if let Some(parent) = parent {
                 self.browse_folder(ui.ctx(), parent);
             }

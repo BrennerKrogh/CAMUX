@@ -1,19 +1,20 @@
-//! The local model behind the Inkling reviews: loads a model server when
-//! first needed and turns terminal text into short summaries.
+//! The local model behind Inkling. Loads a model server on demand for terminal
+//! reviews and Code Map file summaries.
 //!
 //! Which model is loaded depends on how much memory is free at the time; see
 //! [`MODELS`]. All model work happens on one background thread, one request
-//! at a time.
+//! at a time, most urgent first: see [`Priority`].
 
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const HOST: &str = "http://127.0.0.1:8001";
@@ -37,16 +38,34 @@ const MODELS: [Model; 2] = [
         name: "Inkling-2-Mini",
         file: ".camux/models/Inkling-2-Mini-GGUF/Mainline_Support/Inkling-2-Mini-UD-Q3_K_XL.gguf",
         options: &[
-            "--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0.0",
-            "--reasoning-effort", "minimal",
+            "--temp",
+            "1.0",
+            "--top-p",
+            "1.0",
+            "--top-k",
+            "0",
+            "--min-p",
+            "0.0",
+            "--reasoning-effort",
+            "minimal",
         ],
     },
     Model {
         name: "Qwen3.5-4B",
         file: ".camux/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf",
         options: &[
-            "--temp", "0.7", "--top-p", "0.8", "--top-k", "20", "--min-p", "0.0",
-            "--presence-penalty", "1.5", "--reasoning", "off",
+            "--temp",
+            "0.7",
+            "--top-p",
+            "0.8",
+            "--top-k",
+            "20",
+            "--min-p",
+            "0.0",
+            "--presence-penalty",
+            "1.5",
+            "--reasoning",
+            "off",
         ],
     },
 ];
@@ -70,18 +89,6 @@ const SUMMARY_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often the server is checked while nothing is being asked of it.
 const IDLE_CHECK: Duration = Duration::from_secs(5);
 
-const INSTRUCTIONS: &str = "You are shown the recent contents of a terminal \
-running a coding agent or a shell. Answer in JSON with two fields.\n\
-topic: what this session is working on now, as a short title of at most 8 \
-words, like a ticket title (for example: Codebase 3D visualization research). \
-If the work changed direction, title the most recent direction, not the \
-first request. Describe the subject of the work, never who is waiting for \
-whom, and never mention the user, the prompt, or the tool by name.\n\
-needs_input: true only if the program has stopped to ask the user something \
-specific: a question, a choice between options, or approval to run a \
-command. An empty prompt that is simply ready for the next request is false. \
-Work still running is false.";
-
 /// What the model reports about a terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
@@ -89,6 +96,142 @@ pub struct Summary {
     pub topic: String,
     /// The program has stopped to ask the user something.
     pub needs_input: bool,
+}
+
+/// Where a new activity belongs among the tasks so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assignment {
+    /// Position in the list of tasks offered, counted from one; 0 for a new
+    /// task.
+    pub task: usize,
+    /// A name for the new task, when `task` is 0.
+    pub new_name: String,
+}
+
+/// What one part of a codebase uses another for, and how much that matters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionUse {
+    pub text: String,
+    /// 1 (incidental) to 4 (critical).
+    pub importance: u8,
+}
+
+/// How soon a request is served. The model handles one request at a time,
+/// so anything a person is waiting on goes ahead of background work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    /// The user has just selected the thing this describes.
+    Selected,
+    /// One batch of visible cards in a user-initiated Code Map search.
+    Search,
+    /// One step of a summary of a day's work the user asked for.
+    Report,
+    /// A terminal's summary, shown above the terminal.
+    Summary,
+    /// Sorting a session's activity into a task for the tracker.
+    Tracking,
+    /// A file description for the code map.
+    File,
+    /// A connection between two folders, described ahead of being selected.
+    GroupConnection,
+    /// A connection between two files, described ahead of being selected.
+    /// There are many of these, so they go last.
+    FileConnection,
+    /// A summary of a past day nobody has summarized yet.
+    Backfill,
+}
+
+impl Priority {
+    /// Work nobody is waiting on. It is held back only while the user has
+    /// paused it.
+    fn is_background(self) -> bool {
+        self >= Self::File
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Selected => "Selected",
+            Self::Search => "Code Map search",
+            Self::Report => "Day summary",
+            Self::Summary => "Summary",
+            Self::Tracking => "Tracking",
+            Self::File => "File",
+            Self::GroupConnection => "Folder connection",
+            Self::FileConnection => "File connection",
+            Self::Backfill => "Past day summary",
+        }
+    }
+}
+
+/// What the model is doing and what is lined up behind it, most urgent
+/// first.
+#[derive(Clone, Debug, Default)]
+pub struct QueueView {
+    pub running: Option<String>,
+    pub waiting: Vec<(Priority, String)>,
+    /// Requests waiting beyond the ones listed.
+    pub more: usize,
+    /// The user's switch for holding back background work. Shared with the
+    /// model, so setting it here takes effect.
+    pub paused: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FileSummary {
+    pub brief: String,
+    pub detail: String,
+    /// A missing field identifies summaries written before service detection.
+    #[serde(default)]
+    pub services: Option<Vec<ServiceUse>>,
+    /// Missing when the cached file has yet to be scanned for data it owns.
+    #[serde(default)]
+    pub data_objects: Option<Vec<DataObject>>,
+}
+
+#[derive(Deserialize)]
+pub struct MapSearch {
+    pub matches: Vec<MapMatch>,
+}
+
+#[derive(Deserialize)]
+pub struct MapMatch {
+    pub card: usize,
+    pub reason: String,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ServiceUse {
+    pub name: String,
+    pub kind: ServiceKind,
+    #[serde(default)]
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DataObject {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+}
+
+pub const MAX_DATA_OBJECTS: usize = 10;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceKind {
+    Other,
+    Api,
+    Messaging,
+    Storage,
+    SourceControl,
+    Database,
+    Security,
 }
 
 /// Runs the server and stops it again if camux goes away, however camux
@@ -126,14 +269,97 @@ pub struct Status {
     pub model: Option<String>,
 }
 
+mod prompts;
+pub use prompts::{Prompt, PromptSettings};
+
 enum Job {
     Summarize {
         text: String,
         reply: Sender<Result<Summary, String>>,
     },
+    DescribeFile {
+        text: String,
+        reply: Sender<Result<FileSummary, String>>,
+    },
+    Assign {
+        text: String,
+        reply: Sender<Result<Assignment, String>>,
+    },
+    DescribeConnection {
+        text: String,
+        reply: Sender<Result<ConnectionUse, String>>,
+    },
+    SearchMap {
+        text: String,
+        reply: Sender<Result<MapSearch, String>>,
+    },
+    /// Any request answered as JSON with the given properties.
+    Json {
+        prompt: Prompt,
+        text: String,
+        properties: Value,
+        max_tokens: u32,
+        reply: Sender<Result<String, String>>,
+    },
 }
 
+impl Job {
+    fn prompt(&self) -> Prompt {
+        match self {
+            Self::Summarize { .. } => Prompt::TerminalRecap,
+            Self::DescribeFile { .. } => Prompt::MapFile,
+            Self::Assign { .. } => Prompt::TrackerTask,
+            Self::DescribeConnection { .. } => Prompt::MapConnection,
+            Self::SearchMap { .. } => Prompt::MapSearch,
+            Self::Json { prompt, .. } => *prompt,
+        }
+    }
+}
+
+/// A request waiting for the model.
+struct Queued {
+    priority: Priority,
+    /// Order of arrival, to keep equal priorities first come, first served.
+    sequence: u64,
+    /// Shown in the diagnostics menu.
+    label: String,
+    /// Set by the requester when the answer is no longer wanted.
+    cancelled: Option<Arc<AtomicBool>>,
+    job: Job,
+}
+
+impl Queued {
+    /// Sorts the queue: most urgent first, and within a level the oldest
+    /// first. The exception is what the user selects: the newest selection
+    /// is the one they are looking at, so it goes ahead of earlier ones.
+    fn order(&self) -> (Priority, u64) {
+        match self.priority {
+            Priority::Selected => (self.priority, u64::MAX - self.sequence),
+            _ => (self.priority, self.sequence),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+    }
+}
+
+/// How many waiting requests the diagnostics menu lists.
+const QUEUE_LISTED: usize = 40;
+
 struct Shared {
+    prompts: Mutex<PromptSettings>,
+    /// Requests waiting for the model, in no particular order.
+    queue: Mutex<Vec<Queued>>,
+    /// Signalled when a request is added.
+    arrived: Condvar,
+    sequence: AtomicU64,
+    /// The request the model is working on.
+    running: Mutex<Option<String>>,
+    /// The user has paused background work.
+    paused: Arc<AtomicBool>,
     status: Mutex<Status>,
     /// Process id of the server's watchdog, or 0 if camux did not start one.
     server_pid: AtomicU32,
@@ -142,16 +368,20 @@ struct Shared {
 /// Handle to the model. Cheap to clone.
 #[derive(Clone)]
 pub struct Inkling {
-    jobs: Sender<Job>,
     shared: Arc<Shared>,
 }
 
 impl Inkling {
     /// Starts the background thread. `ctx` is repainted whenever the status
     /// changes or a summary is ready.
-    pub fn start(ctx: &egui::Context) -> Self {
-        let (jobs, queue) = mpsc::channel();
+    pub fn start(ctx: &egui::Context, prompts: PromptSettings) -> Self {
         let shared = Arc::new(Shared {
+            prompts: Mutex::new(prompts),
+            queue: Mutex::new(Vec::new()),
+            arrived: Condvar::new(),
+            sequence: AtomicU64::new(0),
+            running: Mutex::new(None),
+            paused: Arc::new(AtomicBool::new(false)),
             status: Mutex::new(Status {
                 state: State::NotLoaded,
                 queued: 0,
@@ -167,20 +397,189 @@ impl Inkling {
             server: None,
             last_used: Instant::now(),
         };
-        std::thread::spawn(move || worker.run(queue));
-        Self { jobs, shared }
+        std::thread::spawn(move || worker.run());
+        Self { shared }
     }
 
     pub fn status(&self) -> Status {
         self.shared.status.lock().unwrap().clone()
     }
 
+    /// What is running and what is waiting, for the diagnostics menu.
+    pub fn queue(&self) -> QueueView {
+        let running = self.shared.running.lock().unwrap().clone();
+        let queue = self.shared.queue.lock().unwrap();
+        let mut waiting: Vec<((Priority, u64), &str)> = queue
+            .iter()
+            .filter(|queued| !queued.is_cancelled())
+            .map(|queued| (queued.order(), queued.label.as_str()))
+            .collect();
+        waiting.sort_unstable_by_key(|(order, _)| *order);
+        QueueView {
+            running,
+            paused: Arc::clone(&self.shared.paused),
+            more: waiting.len().saturating_sub(QUEUE_LISTED),
+            waiting: waiting
+                .into_iter()
+                .take(QUEUE_LISTED)
+                .map(|((priority, _), label)| (priority, label.to_owned()))
+                .collect(),
+        }
+    }
+
+    fn enqueue(
+        &self,
+        priority: Priority,
+        label: String,
+        cancelled: Option<Arc<AtomicBool>>,
+        job: Job,
+    ) {
+        self.shared.status.lock().unwrap().queued += 1;
+        self.shared.queue.lock().unwrap().push(Queued {
+            priority,
+            sequence: self.shared.sequence.fetch_add(1, Ordering::Relaxed),
+            label,
+            cancelled,
+            job,
+        });
+        self.shared.arrived.notify_one();
+    }
+
+    /// Asks what one part of a codebase uses another for. `text` holds the
+    /// import and usage lines; `label` names the connection in the queue.
+    /// `priority` is [`Priority::Selected`] for a connection the user has
+    /// just picked, otherwise one of the connection levels.
+    pub fn describe_connection(
+        &self,
+        text: String,
+        label: String,
+        priority: Priority,
+        cancelled: Arc<AtomicBool>,
+    ) -> Receiver<Result<ConnectionUse, String>> {
+        let (reply, answer) = mpsc::channel();
+        self.enqueue(
+            priority,
+            label,
+            Some(cancelled),
+            Job::DescribeConnection { text, reply },
+        );
+        answer
+    }
+
+    pub fn search_map(
+        &self,
+        text: String,
+        batch: usize,
+        total: usize,
+        cancelled: Arc<AtomicBool>,
+    ) -> Receiver<Result<MapSearch, String>> {
+        let (reply, answer) = mpsc::channel();
+        self.enqueue(
+            Priority::Search,
+            format!("Search Code Map ({batch}/{total})"),
+            Some(cancelled),
+            Job::SearchMap { text, reply },
+        );
+        answer
+    }
+
+    /// Puts `text` to the model with the selected `prompt`, asking for a JSON object
+    /// with `properties` (a JSON schema `properties` map; every property is
+    /// required). The answer is the JSON text.
+    pub fn complete_json(
+        &self,
+        priority: Priority,
+        label: String,
+        prompt: Prompt,
+        text: String,
+        properties: Value,
+        max_tokens: u32,
+    ) -> Receiver<Result<String, String>> {
+        let (reply, answer) = mpsc::channel();
+        self.enqueue(
+            priority,
+            label,
+            None,
+            Job::Json {
+                prompt,
+                text,
+                properties,
+                max_tokens,
+                reply,
+            },
+        );
+        answer
+    }
+
+    pub fn update_prompts(&self, prompts: PromptSettings) {
+        *self.shared.prompts.lock().unwrap() = prompts;
+    }
+
     /// Asks what the terminal showing `text` is about. The answer arrives on
     /// the returned channel; the model is loaded first if it is not already.
     pub fn summarize(&self, text: String) -> Receiver<Result<Summary, String>> {
         let (reply, answer) = mpsc::channel();
-        self.shared.status.lock().unwrap().queued += 1;
-        let _ = self.jobs.send(Job::Summarize { text, reply });
+        self.enqueue(
+            Priority::Summary,
+            "Terminal summary".to_owned(),
+            None,
+            Job::Summarize { text, reply },
+        );
+        answer
+    }
+
+    /// Asks which of `tasks` the `activity` belongs to, or whether it is a
+    /// new one. `previous` is the position in `tasks`, from zero, of the task
+    /// the same session was last on.
+    pub fn assign_task(
+        &self,
+        tasks: &[String],
+        previous: Option<usize>,
+        activity: &str,
+    ) -> Receiver<Result<Assignment, String>> {
+        let mut text = String::from("Tasks so far:\n");
+        if tasks.is_empty() {
+            text.push_str("(none yet)\n");
+        }
+        for (index, task) in tasks.iter().enumerate() {
+            text.push_str(&format!("{}. {task}\n", index + 1));
+        }
+        if let Some(previous) = previous {
+            text.push_str(&format!(
+                "\nThis session's previous task: {}\n",
+                previous + 1
+            ));
+        }
+        text.push_str(&format!("\nNew activity: {activity}"));
+
+        let (reply, answer) = mpsc::channel();
+        self.enqueue(
+            Priority::Tracking,
+            format!("Sort into a task: {activity}"),
+            None,
+            Job::Assign { text, reply },
+        );
+        answer
+    }
+
+    pub fn describe_file(
+        &self,
+        text: String,
+        cancelled: Arc<AtomicBool>,
+    ) -> Receiver<Result<FileSummary, String>> {
+        let (reply, answer) = mpsc::channel();
+        // The request begins with the file's path.
+        let path = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_once(": "))
+            .map_or("a file", |(_, path)| path);
+        self.enqueue(
+            Priority::File,
+            format!("Describe {path}"),
+            Some(cancelled),
+            Job::DescribeFile { text, reply },
+        );
         answer
     }
 
@@ -204,25 +603,98 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, queue: Receiver<Job>) {
+    fn run(mut self) {
         self.refresh();
         loop {
-            match queue.recv_timeout(IDLE_CHECK) {
-                Ok(Job::Summarize { text, reply }) => {
-                    self.update(|status| status.queued = status.queued.saturating_sub(1));
-                    let _ = reply.send(self.summarize(&text));
-                    self.last_used = Instant::now();
-                    self.ctx.request_repaint();
+            let Some(next) = self.next() else {
+                // Nothing came in for a while.
+                if self.server.is_some() && self.last_used.elapsed() > UNLOAD_AFTER {
+                    self.stop_server();
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if self.server.is_some() && self.last_used.elapsed() > UNLOAD_AFTER {
-                        self.stop_server();
-                    }
-                    self.refresh();
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
+                self.refresh();
+                continue;
+            };
+            self.update(|status| status.queued = status.queued.saturating_sub(1));
+            if next.is_cancelled() {
+                continue;
             }
+            *self.shared.running.lock().unwrap() = Some(next.label);
+            let instructions = self
+                .shared
+                .prompts
+                .lock()
+                .unwrap()
+                .text(next.job.prompt())
+                .to_owned();
+            match next.job {
+                Job::Summarize { text, reply } => {
+                    let _ = reply.send(self.run_summary(|| complete(&instructions, &text)));
+                }
+                Job::DescribeFile { text, reply } => {
+                    let _ = reply.send(self.run_summary(|| complete_file(&instructions, &text)));
+                }
+                Job::Assign { text, reply } => {
+                    let _ =
+                        reply.send(self.run_summary(|| complete_assignment(&instructions, &text)));
+                }
+                Job::DescribeConnection { text, reply } => {
+                    let _ =
+                        reply.send(self.run_summary(|| complete_connection(&instructions, &text)));
+                }
+                Job::SearchMap { text, reply } => {
+                    let _ =
+                        reply.send(self.run_summary(|| complete_map_search(&instructions, &text)));
+                }
+                Job::Json {
+                    text,
+                    properties,
+                    max_tokens,
+                    reply,
+                    ..
+                } => {
+                    let _ = reply.send(self.run_summary(|| {
+                        completion_with(&instructions, &text, properties, max_tokens)
+                    }));
+                }
+            }
+            *self.shared.running.lock().unwrap() = None;
+            self.last_used = Instant::now();
+            self.ctx.request_repaint();
         }
+    }
+
+    /// Takes the most urgent waiting request, the oldest among equals.
+    /// Waits up to [`IDLE_CHECK`] for one to arrive.
+    fn next(&mut self) -> Option<Queued> {
+        // Background work stops only when the user pauses it.
+        let held = self.shared.paused.load(Ordering::Relaxed);
+        let ready = |queued: &Queued| !(held && queued.priority.is_background());
+
+        let mut queue = self.shared.queue.lock().unwrap();
+        // Requests whose answer is no longer wanted are dropped here, so they
+        // neither take a turn nor show in the queue.
+        let before = queue.len();
+        queue.retain(|queued| !queued.is_cancelled());
+        let dropped = before - queue.len();
+        if dropped > 0 {
+            let mut status = self.shared.status.lock().unwrap();
+            status.queued = status.queued.saturating_sub(dropped);
+        }
+        if !queue.iter().any(ready) {
+            queue = self
+                .shared
+                .arrived
+                .wait_timeout(queue, IDLE_CHECK)
+                .unwrap()
+                .0;
+        }
+        let index = queue
+            .iter()
+            .enumerate()
+            .filter(|(_, queued)| ready(queued) && !queued.is_cancelled())
+            .min_by_key(|(_, queued)| queued.order())
+            .map(|(index, _)| index)?;
+        Some(queue.swap_remove(index))
     }
 
     fn update(&self, change: impl FnOnce(&mut Status)) {
@@ -263,14 +735,17 @@ impl Worker {
         }
     }
 
-    fn summarize(&mut self, text: &str) -> Result<Summary, String> {
+    fn run_summary<T>(
+        &mut self,
+        complete: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         if let Err(error) = self.ensure_loaded() {
             self.set(State::Failed(error.clone()));
             return Err(error);
         }
         self.set(State::Working);
         let started = Instant::now();
-        let result = complete(text);
+        let result = complete();
         match &result {
             Ok(_) => {
                 let model = served_model();
@@ -421,6 +896,8 @@ enum Health {
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .proxy(None)
+        .max_redirects(0)
         .timeout_global(Some(timeout))
         .build()
         .into()
@@ -437,14 +914,142 @@ fn health() -> Health {
     }
 }
 
-fn complete(text: &str) -> Result<Summary, String> {
+fn complete(instructions: &str, text: &str) -> Result<Summary, String> {
+    let content = completion(
+        instructions,
+        text,
+        json!({ "topic": {"type":"string"}, "needs_input": {"type":"boolean"} }),
+    )?;
+    // A server that ignored the format still gives a usable topic.
+    let (topic, needs_input) = match serde_json::from_str::<Value>(&content) {
+        Ok(answer) => (
+            tidy(answer["topic"].as_str().unwrap_or_default()),
+            answer["needs_input"].as_bool().unwrap_or(false),
+        ),
+        Err(_) => (tidy(&content), false),
+    };
+    if topic.is_empty() {
+        return Err("The model returned no summary".to_owned());
+    }
+    Ok(Summary { topic, needs_input })
+}
+
+fn complete_assignment(instructions: &str, text: &str) -> Result<Assignment, String> {
+    let content = completion(
+        instructions,
+        text,
+        json!({ "task": {"type":"integer"}, "new_name": {"type":"string"} }),
+    )?;
+    let answer: Value = serde_json::from_str(&content)
+        .map_err(|error| format!("Unreadable task assignment: {error}"))?;
+    Ok(Assignment {
+        task: answer["task"].as_u64().unwrap_or(0) as usize,
+        new_name: tidy(answer["new_name"].as_str().unwrap_or_default()),
+    })
+}
+
+fn complete_connection(instructions: &str, text: &str) -> Result<ConnectionUse, String> {
+    let content = completion(
+        instructions,
+        text,
+        json!({
+            "use": {"type":"string"},
+            "importance": {"type":"integer", "enum":[1, 2, 3, 4]},
+        }),
+    )?;
+    let answer: Value = serde_json::from_str(&content)
+        .map_err(|error| format!("Unreadable connection description: {error}"))?;
+    let description = tidy(answer["use"].as_str().unwrap_or_default());
+    if description.is_empty() {
+        return Err("The model returned no description".to_owned());
+    }
+    Ok(ConnectionUse {
+        text: description,
+        importance: answer["importance"].as_u64().unwrap_or(2).clamp(1, 4) as u8,
+    })
+}
+
+fn complete_file(instructions: &str, text: &str) -> Result<FileSummary, String> {
+    let answer = completion(
+        instructions,
+        text,
+        json!({
+            "brief": {"type":"string"}, "detail": {"type":"string"},
+            "services": {"type":"array", "maxItems":6, "items": {
+                "type":"object", "properties": {
+                    "name":{"type":"string"}, "kind":{"type":"string", "enum":[
+                        "other", "api", "messaging", "storage", "source_control", "database", "security"
+                    ]}, "evidence":{"type":"string"}
+                }, "required":["name", "kind", "evidence"], "additionalProperties":false
+            }},
+            "data_objects": {"type":"array", "maxItems":MAX_DATA_OBJECTS, "items": {
+                "type":"object", "properties": {
+                    "name":{"type":"string"}, "description":{"type":"string"}, "evidence":{"type":"string"}
+                }, "required":["name", "description", "evidence"], "additionalProperties":false
+            }}
+        }),
+    )?;
+    let parsed: FileSummary =
+        serde_json::from_str(&answer).map_err(|error| format!("Invalid file summary: {error}"))?;
+    let detail = tidy(&parsed.detail);
+    let brief = tidy(&parsed.brief);
+    let mut short = String::new();
+    for word in brief.split_whitespace().take(10) {
+        if short.chars().count() + word.chars().count() + 1 > 72 {
+            break;
+        }
+        if !short.is_empty() {
+            short.push(' ');
+        }
+        short.push_str(word);
+    }
+    if short.is_empty() || detail.is_empty() {
+        return Err("The model returned an incomplete file summary".into());
+    }
+    Ok(FileSummary {
+        brief: short,
+        detail,
+        services: Some(parsed.services.unwrap_or_default()),
+        data_objects: Some(parsed.data_objects.unwrap_or_default()),
+    })
+}
+
+fn complete_map_search(instructions: &str, text: &str) -> Result<MapSearch, String> {
+    let output = completion(
+        instructions,
+        text,
+        json!({"matches": {"type": "array", "maxItems": 6, "items": {
+            "type": "object", "properties": {"card":{"type":"integer"}, "reason":{"type":"string"}, "line":{"type":"integer"}},
+            "required":["card", "reason", "line"], "additionalProperties":false
+        }}}),
+    )?;
+    serde_json::from_str(&output).map_err(|error| format!("Unreadable Code Map results: {error}"))
+}
+
+fn completion(instructions: &str, text: &str, properties: Value) -> Result<String, String> {
+    let max_tokens = if properties.get("data_objects").is_some() {
+        1280
+    } else if properties.get("matches").is_some() {
+        480
+    } else {
+        300
+    };
+    completion_with(instructions, text, properties, max_tokens)
+}
+
+fn completion_with(
+    instructions: &str,
+    text: &str,
+    properties: Value,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let required: Vec<_> = properties.as_object().unwrap().keys().collect();
     let request = json!({
-        "max_tokens": 300,
+        "max_tokens": max_tokens,
         "messages": [
-            {"role": "system", "content": INSTRUCTIONS},
+            {"role": "system", "content": instructions},
             {"role": "user", "content": text},
         ],
-        // Holds the model to exactly these two fields.
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -452,11 +1057,8 @@ fn complete(text: &str) -> Result<Summary, String> {
                 "strict": true,
                 "schema": {
                     "type": "object",
-                    "properties": {
-                        "topic": {"type": "string"},
-                        "needs_input": {"type": "boolean"},
-                    },
-                    "required": ["topic", "needs_input"],
+                    "properties": properties,
+                    "required": required,
                     "additionalProperties": false,
                 },
             },
@@ -475,21 +1077,10 @@ fn complete(text: &str) -> Result<Summary, String> {
         let message = body["error"]["message"].as_str().unwrap_or("unknown error");
         return Err(format!("The model server refused the request: {message}"));
     }
-    let content = body["choices"][0]["message"]["content"]
+    body["choices"][0]["message"]["content"]
         .as_str()
-        .unwrap_or_default();
-    // A server that ignored the format still gives a usable topic.
-    let (topic, needs_input) = match serde_json::from_str::<Value>(content) {
-        Ok(answer) => (
-            tidy(answer["topic"].as_str().unwrap_or_default()),
-            answer["needs_input"].as_bool().unwrap_or(false),
-        ),
-        Err(_) => (tidy(content), false),
-    };
-    if topic.is_empty() {
-        return Err("The model returned no summary".to_owned());
-    }
-    Ok(Summary { topic, needs_input })
+        .map(str::to_owned)
+        .ok_or_else(|| "The model returned no summary".to_owned())
 }
 
 /// One line of plain text, whatever the model wrapped it in.

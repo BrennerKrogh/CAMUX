@@ -7,7 +7,17 @@ use eframe::egui::{Key, Modifiers};
 /// itself. Printable characters arrive separately as text and are not handled
 /// here.
 pub fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
-    // Cmd combinations belong to the app, never to the program.
+    // Cmd+Backspace deletes back to the start of the line (Ctrl+U), as in
+    // macOS terminals.
+    if (modifiers.command || modifiers.mac_cmd)
+        && key == Key::Backspace
+        && !modifiers.alt
+        && !modifiers.ctrl
+        && !modifiers.shift
+    {
+        return Some(vec![0x15]);
+    }
+    // Other Cmd combinations belong to the app, never to the program.
     if modifiers.command || modifiers.mac_cmd {
         return None;
     }

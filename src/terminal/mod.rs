@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -96,7 +96,14 @@ struct Listener {
     /// When the current run of output began: the first write after a quiet
     /// spell of [`BURST_GAP`].
     burst_start: Arc<AtomicU64>,
+    /// The terminal is not on screen, so its output need not be drawn at
+    /// once.
+    hidden: Arc<AtomicBool>,
 }
+
+/// How long output of a terminal that is not on screen may wait before the
+/// app looks at it.
+const HIDDEN_WAKE: Duration = Duration::from_millis(500);
 
 /// Output separated by less than this belongs to one run of activity.
 const BURST_GAP: Duration = Duration::from_secs(4);
@@ -117,6 +124,12 @@ impl EventListener for Listener {
                 if now.saturating_sub(last) > BURST_GAP.as_millis() as u64 {
                     self.burst_start.store(now, Ordering::Release);
                 }
+                // Nothing to draw: wake only often enough to keep up with
+                // what the program is doing.
+                if self.hidden.load(Ordering::Relaxed) {
+                    self.ctx.request_repaint_after(HIDDEN_WAKE);
+                    return;
+                }
             }
             other => {
                 let _ = self.events.send(other);
@@ -134,6 +147,7 @@ pub struct Session {
     started: Instant,
     last_output: Arc<AtomicU64>,
     burst_start: Arc<AtomicU64>,
+    hidden: Arc<AtomicBool>,
     /// When the user last typed or clicked here, in milliseconds after
     /// `started`; 0 if never.
     last_input: u64,
@@ -166,6 +180,7 @@ impl Session {
         let started = Instant::now();
         let last_output = Arc::new(AtomicU64::new(0));
         let burst_start = Arc::new(AtomicU64::new(0));
+        let hidden = Arc::new(AtomicBool::new(false));
         let listener = Listener {
             ctx: ctx.clone(),
             events: events_tx,
@@ -173,6 +188,7 @@ impl Session {
             started,
             last_output: Arc::clone(&last_output),
             burst_start: Arc::clone(&burst_start),
+            hidden: Arc::clone(&hidden),
         };
         let term = Term::new(Config::default(), &size, listener.clone());
         let term = Arc::new(FairMutex::new(term));
@@ -218,6 +234,7 @@ impl Session {
             started,
             last_output,
             burst_start,
+            hidden,
             last_input: 0,
             events,
             size,
@@ -318,6 +335,12 @@ impl Session {
     /// Sends bytes to the program as if typed.
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         let _ = self.pty.send(Msg::Input(bytes.into()));
+    }
+
+    /// Types `text` as a paste: bracketed if the program asked for that, so
+    /// it is taken as text and not as keys.
+    pub fn paste(&self, text: &str) {
+        self.write(keys::paste_bytes(text, self.mode()));
     }
 
     /// Handles what the emulator reported since the last call. Call once per
@@ -456,6 +479,16 @@ impl Session {
         } else {
             // Not wanted now; report afresh if the program asks later.
             self.reported_focus = None;
+        }
+    }
+
+    /// Says whether the terminal is off screen, in a workspace that is not
+    /// showing. A hidden terminal keeps running; it loses keyboard focus and
+    /// its output no longer redraws the window straight away.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden.store(hidden, Ordering::Relaxed);
+        if hidden {
+            self.report_focus(false);
         }
     }
 

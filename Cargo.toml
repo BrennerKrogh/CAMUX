@@ -3,7 +3,11 @@ name = "camux"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["crates/browser"]
+
 [dependencies]
+camux-browser = { path = "crates/browser" }
 alacritty_terminal = "0.26"
 eframe = { version = "0.37", features = ["persistence"] }
 libc = "0.2"
@@ -12,7 +16,17 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 syn = { version = "2.0.119", features = ["full"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "network"] }
-ureq = { version = "3.5.2", default-features = false, features = ["json"] }
+ureq = { version = "3.5.2", default-features = false, features = ["json", "rustls"] }
+base64 = "0.22"
+ring = "0.17"
+url = "2.5"
+egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark", "fetch", "load-images"] }
+egui_extras = { version = "0.37", default-features = false, features = ["image", "http", "file"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-security = { version = "0.3", default-features = false, features = ["SecBase", "SecItem"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot", "eframe"] }

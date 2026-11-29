@@ -24,7 +24,11 @@ const TREND_HEIGHT: f32 = 28.0;
 const MIN_NETWORK_SCALE: f32 = 10_000.0;
 
 /// `inkling` is the local model's status, when the model is in use.
-pub fn show(ui: &mut Ui, diagnostics: &Diagnostics, inkling: Option<&inkling::Status>) {
+pub fn show(
+    ui: &mut Ui,
+    diagnostics: &Diagnostics,
+    inkling: Option<&(inkling::Status, inkling::QueueView)>,
+) {
     let palette = Palette::for_ui(ui);
     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
     // Rows are as tall as their text rather than as tall as a button.
@@ -54,7 +58,75 @@ pub fn show(ui: &mut Ui, diagnostics: &Diagnostics, inkling: Option<&inkling::St
 }
 
 /// Whether the local model is in memory and what it is doing.
-fn inkling_section(ui: &mut Ui, palette: &Palette, status: &inkling::Status) {
+/// How many waiting requests are listed before the rest are counted.
+const QUEUE_ROWS: usize = 12;
+
+/// What the model is doing now and what is lined up behind it, most urgent
+/// first, folded away until asked for.
+fn queue_dropdown(ui: &mut Ui, palette: &Palette, queue: &inkling::QueueView) {
+    let total = queue.waiting.len() + queue.more;
+    let title = RichText::new(format!("Queue ({total})"))
+        .size(SMALL_SIZE)
+        .color(palette.text_secondary);
+    egui::CollapsingHeader::new(title)
+        .id_salt("inkling_queue")
+        .show(ui, |ui| {
+            let mut paused = queue.paused.load(std::sync::atomic::Ordering::Relaxed);
+            let switch = ui
+                .checkbox(
+                    &mut paused,
+                    RichText::new("Pause background work").size(SMALL_SIZE),
+                )
+                .on_hover_text(
+                    "Holds back file and connection descriptions for the code map. \
+                     Terminal summaries and anything you select still run.",
+                );
+            if switch.changed() {
+                queue
+                    .paused
+                    .store(paused, std::sync::atomic::Ordering::Relaxed);
+            }
+            match &queue.running {
+                Some(running) => {
+                    key_row(ui, palette, Some(palette.good), "Now", |_| {});
+                    queue_entry(ui, palette, running);
+                }
+                None if total == 0 => {
+                    small(ui, palette, "Nothing waiting");
+                }
+                None => {}
+            }
+            // Requests arrive grouped by urgency; name each group once.
+            let mut group = None;
+            for (priority, label) in queue.waiting.iter().take(QUEUE_ROWS) {
+                if group != Some(*priority) {
+                    group = Some(*priority);
+                    small(ui, palette, priority.name());
+                }
+                queue_entry(ui, palette, label);
+            }
+            let hidden = total.saturating_sub(QUEUE_ROWS.min(queue.waiting.len()));
+            if hidden > 0 {
+                small(ui, palette, &format!("and {hidden} more"));
+            }
+        });
+}
+
+/// One request, indented under its heading and cut short if long.
+fn queue_entry(ui: &mut Ui, palette: &Palette, label: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        let text = RichText::new(label).size(SMALL_SIZE).color(palette.text);
+        ui.add(egui::Label::new(text).truncate())
+            .on_hover_text(label);
+    });
+}
+
+fn inkling_section(
+    ui: &mut Ui,
+    palette: &Palette,
+    (status, queue): &(inkling::Status, inkling::QueueView),
+) {
     use inkling::State;
 
     header(ui, palette, "Inkling", |ui| {
@@ -100,6 +172,7 @@ fn inkling_section(ui: &mut Ui, palette: &Palette, status: &inkling::Status) {
             small_value(ui, palette, &format!("{:.1} s", duration.as_secs_f32()));
         });
     }
+    queue_dropdown(ui, palette, queue);
 }
 
 fn cpu_section(ui: &mut Ui, palette: &Palette, cpu: &CpuSample, history: &History) {

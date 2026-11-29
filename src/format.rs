@@ -62,7 +62,7 @@ pub fn short_date(time: SystemTime) -> Option<String> {
     })
 }
 
-/// `Thursday 26 Nov 2026  15:42`, in local time. `at` is seconds since 1970.
+/// `Thursday 26 Nov 2026  3:42 pm`, in local time. `at` is seconds since 1970.
 pub fn date_time(at: i64) -> String {
     const DAYS: [&str; 7] = [
         "Sunday",
@@ -77,15 +77,25 @@ pub fn date_time(at: i64) -> String {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let tm = local_calendar(at);
+    let (hour, half) = twelve_hour(tm.tm_hour.clamp(0, 23) as usize);
     format!(
-        "{} {} {} {}  {:02}:{:02}",
+        "{} {} {} {}  {hour}:{:02} {half}",
         DAYS[tm.tm_wday.rem_euclid(7) as usize],
         tm.tm_mday,
         MONTHS[tm.tm_mon.rem_euclid(12) as usize],
         tm.tm_year + 1900,
-        tm.tm_hour,
         tm.tm_min,
     )
+}
+
+/// An hour of the day, 0 to 23, on a twelve-hour clock.
+pub fn twelve_hour(hour: usize) -> (usize, &'static str) {
+    let half = if hour < 12 { "am" } else { "pm" };
+    let hour = match hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    (hour, half)
 }
 
 pub fn local_calendar(at: i64) -> libc::tm {

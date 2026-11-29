@@ -211,6 +211,11 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Whether this is a dark theme.
+    pub fn is_dark(&self) -> bool {
+        self.dark
+    }
+
     /// The palette of the theme last passed to [`apply`].
     pub fn for_ui(ui: &egui::Ui) -> Self {
         ui.ctx()
@@ -280,8 +285,9 @@ pub fn apply(ctx: &egui::Context, theme: Theme) {
     ctx.data_mut(|data| data.insert_temp(palette_id(), palette));
 }
 
-/// Frame for a side menu. Menus sit on the chart surface so marks keep the
-/// contrast they were checked against.
+/// Frame for a menu's content. Menus sit on the chart surface so marks keep
+/// the contrast they were checked against.
+#[cfg(test)]
 pub fn menu_frame(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(Palette::for_ui(ui).surface)
